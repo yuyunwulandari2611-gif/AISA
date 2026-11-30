@@ -9,12 +9,14 @@ import {
   authenticateStudent,
   DEFAULT_SITE_SETTINGS,
   deleteAssessmentById,
+  deleteExamDraft,
   deleteQuestionById,
   deleteQuestionsByAssessmentId,
   deleteStaffById,
   deleteStudentById,
   deleteSubmissionById,
   getDetailedIntegrationStatus,
+  getExamDraft,
   getGasConfig,
   getIntegrationStatus,
   getSiteSettings,
@@ -30,6 +32,7 @@ import {
   saveSubmission,
   testSupabaseConnection,
   upsertAssessment,
+  upsertExamDraft,
   upsertQuestion,
   upsertQuestionsBatch,
   upsertStaff,
@@ -39,6 +42,8 @@ import {
   computeDomainBreakdown,
   computePredicate,
   gradeQuestion,
+  hasQuestionScoringChanged,
+  regradeSubmissionRecord,
 } from './grading.ts';
 import {
   buildCsvTemplateString,
@@ -58,6 +63,7 @@ import type {
   AntiCheatLog,
   Assessment,
   DriveAsset,
+  ExamDraft,
   GasTestResult,
   Question,
   SafeQuestion,
@@ -325,6 +331,210 @@ function shuffleArray<T>(items: T[]): T[] {
     [arr[i], arr[j]] = [arr[j], arr[i]];
   }
   return arr;
+}
+
+function redactSubmissionForStudent(s: SubmissionRecord): SubmissionRecord {
+  return {
+    ...s,
+    totalPointsEarned: 0,
+    totalPointsMax: 0,
+    finalScore: 0,
+    predicate: 'Cukup',
+    domainBreakdown: [],
+    gradedItems: [],
+  };
+}
+
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function sanitizeAnswersMap(raw: unknown): Record<string, StudentAnswerPayload> {
+  const result: Record<string, StudentAnswerPayload> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key || UNSAFE_KEYS.has(key) || !val || typeof val !== 'object' || Array.isArray(val)) {
+      continue;
+    }
+    const obj = val as Record<string, unknown>;
+    const clean: StudentAnswerPayload = { questionId: key };
+    if (typeof obj.selectedOptionId === 'string') {
+      clean.selectedOptionId = obj.selectedOptionId;
+    }
+    if (Array.isArray(obj.selectedOptionIds)) {
+      clean.selectedOptionIds = obj.selectedOptionIds.filter(
+        (id): id is string => typeof id === 'string'
+      );
+    }
+    if (obj.categoryAnswers && typeof obj.categoryAnswers === 'object' && !Array.isArray(obj.categoryAnswers)) {
+      const cat: Record<string, 'A' | 'B'> = {};
+      for (const [optId, side] of Object.entries(obj.categoryAnswers as Record<string, unknown>)) {
+        if (!UNSAFE_KEYS.has(optId) && (side === 'A' || side === 'B')) {
+          cat[optId] = side;
+        }
+      }
+      clean.categoryAnswers = cat;
+    }
+    if (typeof obj.shortAnswerText === 'string') {
+      clean.shortAnswerText = obj.shortAnswerText.slice(0, 1000);
+    }
+    if (typeof obj.essayText === 'string') {
+      clean.essayText = obj.essayText.slice(0, 20000);
+    }
+    result[key] = clean;
+  }
+  return result;
+}
+
+function sanitizeFlaggedMap(raw: unknown): Record<string, boolean> {
+  const result: Record<string, boolean> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key || UNSAFE_KEYS.has(key)) continue;
+    if (val === true) result[key] = true;
+  }
+  return result;
+}
+
+function countAnsweredQuestions(answers: Record<string, StudentAnswerPayload> | undefined): number {
+  if (!answers) return 0;
+  let count = 0;
+  for (const ans of Object.values(answers)) {
+    if (!ans) continue;
+    const hasPg = Boolean(ans.selectedOptionId);
+    const hasPgk = Array.isArray(ans.selectedOptionIds) && ans.selectedOptionIds.length > 0;
+    const hasKat =
+      ans.categoryAnswers &&
+      Object.values(ans.categoryAnswers).some((v) => v === 'A' || v === 'B');
+    const hasIsian = Boolean(ans.shortAnswerText && ans.shortAnswerText.trim().length > 0);
+    const hasEssay = Boolean(ans.essayText && ans.essayText.trim().length > 0);
+    if (hasPg || hasPgk || hasKat || hasIsian || hasEssay) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function toSafeQuestion(
+  q: Question,
+  orderedOptions: Question['options']
+): SafeQuestion {
+  return {
+    id: q.id,
+    assessmentId: q.assessmentId,
+    orderNumber: q.orderNumber,
+    type: q.type,
+    domain: q.domain,
+    cognitiveLevel: q.cognitiveLevel,
+    stimulusTitle: q.stimulusTitle,
+    stimulusPassage: q.stimulusPassage,
+    imageUrl: q.imageUrl,
+    imageCaption: q.imageCaption,
+    videoUrl: q.videoUrl,
+    videoCaption: q.videoCaption,
+    prompt: q.prompt,
+    options: orderedOptions,
+    categoryLabels:
+      q.type === 'pgk_kategori'
+        ? q.categoryLabels ||
+          q.options?.find((o) => Array.isArray(o.categoryPair))?.categoryPair || [
+            'Sesuai',
+            'Tidak Sesuai',
+          ]
+        : undefined,
+    maxPoints: q.maxPoints,
+  };
+}
+
+async function prepareSessionQuestionsAndDraft(params: {
+  assessment: Assessment;
+  rawQuestions: Question[];
+  student: SessionUser;
+  existingDraft: ExamDraft | null;
+}): Promise<{ safeQuestions: SafeQuestion[]; draft: ExamDraft }> {
+  const { assessment, rawQuestions, student, existingDraft } = params;
+  const sortedBase = [...rawQuestions].sort((a, b) => a.orderNumber - b.orderNumber);
+  const qById = new Map(sortedBase.map((q) => [q.id, q]));
+
+  let orderedQuestions: Question[];
+  const optionOrders: Record<string, string[]> = { ...(existingDraft?.optionOrders || {}) };
+
+  if (existingDraft && Array.isArray(existingDraft.questionOrder) && existingDraft.questionOrder.length > 0) {
+    const seen = new Set<string>();
+    orderedQuestions = [];
+    for (const qId of existingDraft.questionOrder) {
+      const found = qById.get(qId);
+      if (found && !seen.has(found.id)) {
+        seen.add(found.id);
+        orderedQuestions.push(found);
+      }
+    }
+    for (const q of sortedBase) {
+      if (!seen.has(q.id)) {
+        orderedQuestions.push(q);
+      }
+    }
+  } else {
+    orderedQuestions = assessment.shuffleQuestions ? shuffleArray(sortedBase) : sortedBase;
+  }
+
+  const safeQuestions: SafeQuestion[] = orderedQuestions.map((q) => {
+    let opts = q.options || [];
+    const savedOptIds = optionOrders[q.id];
+    if (Array.isArray(savedOptIds) && savedOptIds.length > 0) {
+      const optMap = new Map(opts.map((o) => [o.id, o]));
+      const seenOpt = new Set<string>();
+      const reordered: Question['options'] = [];
+      for (const oid of savedOptIds) {
+        const found = optMap.get(oid);
+        if (found && !seenOpt.has(found.id)) {
+          seenOpt.add(found.id);
+          reordered.push(found);
+        }
+      }
+      for (const o of opts) {
+        if (!seenOpt.has(o.id)) reordered.push(o);
+      }
+      opts = reordered;
+    } else if (assessment.shuffleQuestions && q.type === 'pg' && opts.length > 1) {
+      opts = shuffleArray(opts);
+      optionOrders[q.id] = opts.map((o) => o.id);
+    }
+    return toSafeQuestion(q, opts);
+  });
+
+  if (existingDraft) {
+    const needsOrderSync =
+      existingDraft.questionOrder.length === 0 && orderedQuestions.length > 0;
+    if (needsOrderSync) {
+      const updated = await upsertExamDraft({
+        ...existingDraft,
+        questionOrder: orderedQuestions.map((q) => q.id),
+        optionOrders,
+        updatedAt: new Date().toISOString(),
+      });
+      return { safeQuestions, draft: updated };
+    }
+    return { safeQuestions, draft: existingDraft };
+  }
+
+  const nowIso = new Date().toISOString();
+  const initialDurationSec = Math.max(1, Number(assessment.durationMinutes) || 45) * 60;
+  const freshDraft: ExamDraft = {
+    id: `${assessment.id}__${student.identifier}`,
+    assessmentId: assessment.id,
+    studentId: student.id,
+    studentNisn: student.identifier,
+    startedAt: nowIso,
+    updatedAt: nowIso,
+    questionOrder: orderedQuestions.map((q) => q.id),
+    optionOrders,
+    currentIndex: 0,
+    remainingSeconds: initialDurationSec,
+    violationCount: 0,
+    answers: {},
+    flagged: {},
+  };
+  await upsertExamDraft(freshDraft);
+  return { safeQuestions, draft: freshDraft };
 }
 
 export function createApiApp(): express.Express {
@@ -878,12 +1088,22 @@ export function createApiApp(): express.Express {
           authUser.role === 'student'
             ? subs.find((s) => s.studentNisn === authUser.identifier)
             : undefined;
+        const myDraft =
+          authUser.role === 'student' && !mySubmission
+            ? db.examDrafts.find(
+                (d) => d.assessmentId === a.id && d.studentNisn === authUser.identifier
+              )
+            : undefined;
         const { token: _t, ...safeAssessment } = a;
         return {
           ...(authUser.role === 'student' ? safeAssessment : a),
           questionCount: qList.length,
           submissionCount: subs.length,
-          mySubmission: mySubmission || null,
+          mySubmission: mySubmission ? redactSubmissionForStudent(mySubmission) : null,
+          hasDraft: Boolean(myDraft),
+          draftAnsweredCount: myDraft ? countAnsweredQuestions(myDraft.answers) : 0,
+          draftRemainingSeconds: myDraft ? myDraft.remainingSeconds : null,
+          draftUpdatedAt: myDraft ? myDraft.updatedAt : null,
         };
       });
 
@@ -990,49 +1210,24 @@ export function createApiApp(): express.Express {
         if (existingSub) {
           return res.status(409).json({
             error: 'Anda sudah menyelesaikan asesmen ini.',
-            submission: existingSub,
+            submission: redactSubmissionForStudent(existingSub),
           });
         }
 
-        let qList = db.questions
-          .filter((q) => q.assessmentId === assessment.id)
-          .sort((a, b) => a.orderNumber - b.orderNumber);
-
-        if (assessment.shuffleQuestions) {
-          qList = shuffleArray(qList);
-        }
-
-        const safeQuestions: SafeQuestion[] = qList.map((q) => ({
-          id: q.id,
-          assessmentId: q.assessmentId,
-          orderNumber: q.orderNumber,
-          type: q.type,
-          domain: q.domain,
-          cognitiveLevel: q.cognitiveLevel,
-          stimulusTitle: q.stimulusTitle,
-          stimulusPassage: q.stimulusPassage,
-          imageUrl: q.imageUrl,
-          imageCaption: q.imageCaption,
-          videoUrl: q.videoUrl,
-          videoCaption: q.videoCaption,
-          prompt: q.prompt,
-          options:
-            assessment.shuffleQuestions && q.type === 'pg' ? shuffleArray(q.options) : q.options,
-          categoryLabels:
-            q.type === 'pgk_kategori'
-              ? q.categoryLabels ||
-                q.options?.find((o) => Array.isArray(o.categoryPair))?.categoryPair || [
-                  'Sesuai',
-                  'Tidak Sesuai',
-                ]
-              : undefined,
-          maxPoints: q.maxPoints,
-        }));
+        const existingDraft = await getExamDraft(assessment.id, studentNisn);
+        const rawQuestions = db.questions.filter((q) => q.assessmentId === assessment.id);
+        const { safeQuestions, draft } = await prepareSessionQuestionsAndDraft({
+          assessment,
+          rawQuestions,
+          student: req.authUser!,
+          existingDraft,
+        });
 
         res.json({
           assessment,
           questions: safeQuestions,
-          startedAt: new Date().toISOString(),
+          startedAt: draft.startedAt,
+          draft,
         });
       } catch (err) {
         console.error('Verify token error:', err);
@@ -1040,6 +1235,152 @@ export function createApiApp(): express.Express {
       }
     }
   );
+
+  // Resume an already-verified in-progress exam session without resetting progress
+  app.post(
+    '/api/assessments/:id/resume',
+    requireRoles('student'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const studentNisn = req.authUser!.identifier;
+        const db = await loadDb({ forceFresh: true });
+        const assessment = db.assessments.find((a) => a.id === req.params.id);
+        if (!assessment) {
+          return res.status(404).json({ error: 'Asesmen tidak ditemukan.' });
+        }
+        if (assessment.status !== 'active') {
+          return res.status(403).json({ error: 'Asesmen ini sedang tidak aktif.' });
+        }
+
+        const existingSub = db.submissions.find(
+          (s) => s.assessmentId === assessment.id && s.studentNisn === studentNisn
+        );
+        if (existingSub && existingSub.isLocked) {
+          return res.status(423).json({
+            error:
+              'Sesi ujian Anda dikunci karena pelanggaran keamanan anti-kecurangan. Hubungi Guru atau Proktor untuk membuka kunci.',
+          });
+        }
+        if (existingSub) {
+          return res.status(409).json({
+            error: 'Anda sudah menyelesaikan asesmen ini.',
+            submission: redactSubmissionForStudent(existingSub),
+          });
+        }
+
+        const existingDraft = await getExamDraft(assessment.id, studentNisn);
+        if (!existingDraft) {
+          return res.status(404).json({
+            error: 'Sesi ujian sebelumnya tidak ditemukan di server. Silakan masukkan token ujian dari pengawas.',
+          });
+        }
+
+        const rawQuestions = db.questions.filter((q) => q.assessmentId === assessment.id);
+        const { safeQuestions, draft } = await prepareSessionQuestionsAndDraft({
+          assessment,
+          rawQuestions,
+          student: req.authUser!,
+          existingDraft,
+        });
+
+        const { token: _t, ...safeAssessment } = assessment;
+        res.json({
+          assessment: safeAssessment,
+          questions: safeQuestions,
+          startedAt: draft.startedAt,
+          draft,
+        });
+      } catch (err) {
+        console.error('Resume exam error:', err);
+        res.status(500).json({ error: 'Gagal melanjutkan sesi asesmen.' });
+      }
+    }
+  );
+
+  // Autosave student exam progress (answers, flagged questions, timer, position)
+  app.put('/api/exam/draft', requireRoles('student'), async (req: AuthedRequest, res) => {
+    try {
+      const authUser = req.authUser!;
+      const body = (req.body || {}) as {
+        assessmentId?: unknown;
+        startedAt?: unknown;
+        currentIndex?: unknown;
+        remainingSeconds?: unknown;
+        violationCount?: unknown;
+        answers?: unknown;
+        flagged?: unknown;
+      };
+
+      const assessmentId = typeof body.assessmentId === 'string' ? body.assessmentId.trim() : '';
+      if (!assessmentId) {
+        return res.status(400).json({ error: 'ID asesmen wajib diisi.' });
+      }
+
+      let db = await loadDb();
+      let assessment = db.assessments.find((a) => a.id === assessmentId);
+      if (!assessment) {
+        db = await loadDb({ forceFresh: true });
+        assessment = db.assessments.find((a) => a.id === assessmentId);
+      }
+      if (!assessment) {
+        return res.status(404).json({ error: 'Asesmen tidak ditemukan.' });
+      }
+
+      const existingSub = db.submissions.find(
+        (s) => s.assessmentId === assessmentId && s.studentNisn === authUser.identifier
+      );
+      if (existingSub) {
+        return res.status(409).json({ error: 'Asesmen ini sudah dikumpulkan.' });
+      }
+
+      const existingDraft = await getExamDraft(assessmentId, authUser.identifier);
+      const maxDurationSec = Math.max(1, Number(assessment.durationMinutes) || 45) * 60;
+      const rawRemaining = Number(body.remainingSeconds);
+      const clampedRemaining = Number.isFinite(rawRemaining)
+        ? Math.min(maxDurationSec, Math.max(0, Math.round(rawRemaining)))
+        : existingDraft?.remainingSeconds ?? maxDurationSec;
+
+      const rawIndex = Number(body.currentIndex);
+      const questionCount = db.questions.filter((q) => q.assessmentId === assessmentId).length;
+      const maxIndex = Math.max(0, questionCount - 1);
+      const clampedIndex = Number.isFinite(rawIndex)
+        ? Math.min(maxIndex, Math.max(0, Math.round(rawIndex)))
+        : existingDraft?.currentIndex ?? 0;
+
+      const incomingViolations = Number.isFinite(Number(body.violationCount))
+        ? Math.max(0, Math.round(Number(body.violationCount)))
+        : 0;
+      const violationCount = Math.max(existingDraft?.violationCount || 0, incomingViolations);
+
+      const cleanAnswers = sanitizeAnswersMap(body.answers);
+      const cleanFlagged = sanitizeFlaggedMap(body.flagged);
+      const nowIso = new Date().toISOString();
+
+      const nextDraft: ExamDraft = {
+        id: `${assessmentId}__${authUser.identifier}`,
+        assessmentId,
+        studentId: authUser.id,
+        studentNisn: authUser.identifier,
+        startedAt:
+          existingDraft?.startedAt ||
+          (typeof body.startedAt === 'string' && body.startedAt ? body.startedAt : nowIso),
+        updatedAt: nowIso,
+        questionOrder: existingDraft?.questionOrder || [],
+        optionOrders: existingDraft?.optionOrders,
+        currentIndex: clampedIndex,
+        remainingSeconds: clampedRemaining,
+        violationCount,
+        answers: cleanAnswers,
+        flagged: cleanFlagged,
+      };
+
+      await upsertExamDraft(nextDraft);
+      res.json({ ok: true, updatedAt: nextDraft.updatedAt });
+    } catch (err) {
+      console.error('Autosave draft error:', err);
+      res.status(500).json({ error: 'Gagal menyimpan progres jawaban.' });
+    }
+  });
 
   // Structural format template downloads (zero dummy student/exam state, pure format guide)
   app.get('/api/questions/import-template', (req, res) => {
@@ -1215,17 +1556,42 @@ export function createApiApp(): express.Express {
 
       await upsertQuestionsBatch(preparedQuestions);
 
-      const refreshedDb = await loadDb();
+      const refreshedDb = await loadDb({ forceFresh: true });
       const allForAsm = refreshedDb.questions
         .filter((q) => q.assessmentId === assessmentId)
         .sort((a, b) => a.orderNumber - b.orderNumber);
 
-      return res.json({ count: preparedQuestions.length, questions: allForAsm });
+      const regradedCount = await regradeSubmissionsForAssessment(assessmentId, {
+        changedQuestionIds: new Set(preparedQuestions.map((q) => q.id)),
+      });
+
+      return res.json({ count: preparedQuestions.length, questions: allForAsm, regradedCount });
     } catch (err) {
       console.error('Bulk import questions error:', err);
       return res.status(500).json({ error: 'Gagal menyimpan soal hasil impor dokumen.' });
     }
   });
+
+  async function regradeSubmissionsForAssessment(
+    assessmentId: string,
+    options?: { changedQuestionIds?: Set<string>; forceAll?: boolean }
+  ): Promise<number> {
+    const freshDb = await loadDb({ forceFresh: true });
+    const assessmentQuestions = freshDb.questions
+      .filter((q) => q.assessmentId === assessmentId)
+      .sort((a, b) => a.orderNumber - b.orderNumber);
+    const targetSubs = freshDb.submissions.filter((s) => s.assessmentId === assessmentId);
+    if (targetSubs.length === 0) return 0;
+
+    let updatedCount = 0;
+    for (const subSummary of targetSubs) {
+      const fullSub = (await getSubmissionById(subSummary.id)) || subSummary;
+      const regraded = regradeSubmissionRecord(fullSub, assessmentQuestions, options);
+      await saveSubmission(regraded);
+      updatedCount += 1;
+    }
+    return updatedCount;
+  }
 
   app.get(
     '/api/questions/:assessmentId',
@@ -1263,7 +1629,7 @@ export function createApiApp(): express.Express {
           .status(400)
           .json({ error: 'Asesmen dan pertanyaan atau gambar soal wajib diisi.' });
       }
-      const db = await loadDb();
+      const db = await loadDb({ forceFresh: true });
       const targetAsm = db.assessments.find((a) => a.id === payload.assessmentId);
       if (!targetAsm) {
         return res.status(404).json({ error: 'Jadwal asesmen tidak ditemukan.' });
@@ -1273,6 +1639,9 @@ export function createApiApp(): express.Express {
           error: `Akses ditolak: jadwal mapel ini ditugaskan kepada ${targetAsm.assignedTeacherName || 'guru lain'}. Anda hanya dapat membuat soal sesuai jadwal penugasan Anda.`,
         });
       }
+      const prevQuestion = payload.id
+        ? db.questions.find((q) => q.id === payload.id)
+        : undefined;
       const teacherName = req.authUser!.name || targetAsm.assignedTeacherName || 'Guru Pengampu';
       const safeQuestionImage = await normalizeMediaUrl(payload.imageUrl, teacherName, 'q_img');
       const isTextAnswer = payload.type === 'essay' || payload.type === 'isian';
@@ -1303,7 +1672,13 @@ export function createApiApp(): express.Express {
         maxPoints: Number(payload.maxPoints || 10),
         orderNumber: Number(payload.orderNumber || 1),
       });
-      res.json({ question: saved });
+
+      const scoringChanged = hasQuestionScoringChanged(prevQuestion, saved);
+      const regradedCount = await regradeSubmissionsForAssessment(saved.assessmentId, {
+        changedQuestionIds: scoringChanged ? new Set([saved.id]) : new Set(),
+      });
+
+      res.json({ question: saved, regradedCount, scoringChanged });
     } catch {
       res.status(500).json({ error: 'Gagal menyimpan butir soal.' });
     }
@@ -1312,7 +1687,7 @@ export function createApiApp(): express.Express {
   app.delete('/api/questions/:id', requireRoles('guru'), async (req: AuthedRequest, res) => {
     try {
       const actorId = req.authUser!.id;
-      const db = await loadDb();
+      const db = await loadDb({ forceFresh: true });
       const targetQ = db.questions.find((q) => q.id === req.params.id);
       if (targetQ) {
         const targetAsm = db.assessments.find((a) => a.id === targetQ.assessmentId);
@@ -1323,11 +1698,58 @@ export function createApiApp(): express.Express {
         }
       }
       await deleteQuestionById(String(req.params.id));
-      res.json({ ok: true });
+      const regradedCount = targetQ
+        ? await regradeSubmissionsForAssessment(targetQ.assessmentId)
+        : 0;
+      res.json({ ok: true, regradedCount });
     } catch {
       res.status(500).json({ error: 'Gagal menghapus soal.' });
     }
   });
+
+  // Manual recalculation trigger for an assessment (or all accessible assessments)
+  app.post(
+    '/api/submissions/regrade',
+    requireRoles('admin', 'guru'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const authUser = req.authUser!;
+        const { assessmentId, includeManualAdjusted } = (req.body || {}) as {
+          assessmentId?: string;
+          includeManualAdjusted?: boolean;
+        };
+        const db = await loadDb({ forceFresh: true });
+        let targetAssessments = db.assessments;
+
+        if (authUser.role === 'guru') {
+          targetAssessments = targetAssessments.filter(
+            (a) => a.assignedTeacherId === authUser.id
+          );
+        }
+        if (assessmentId && assessmentId !== 'all') {
+          const found = targetAssessments.find((a) => a.id === assessmentId);
+          if (!found) {
+            return res.status(403).json({
+              error: 'Asesmen tidak ditemukan atau bukan bagian dari penugasan Anda.',
+            });
+          }
+          targetAssessments = [found];
+        }
+
+        let regradedCount = 0;
+        for (const asm of targetAssessments) {
+          regradedCount += await regradeSubmissionsForAssessment(asm.id, {
+            forceAll: Boolean(includeManualAdjusted),
+          });
+        }
+
+        res.json({ ok: true, regradedCount });
+      } catch (err) {
+        console.error('Manual regrade error:', err);
+        res.status(500).json({ error: 'Gagal menghitung ulang skor jawaban siswa.' });
+      }
+    }
+  );
 
   // Automated Grading & Instant Gradebook Submission
   app.post('/api/exam/submit', requireRoles('student'), async (req: AuthedRequest, res) => {
@@ -1369,7 +1791,21 @@ export function createApiApp(): express.Express {
           .sort((a, b) => a.orderNumber - b.orderNumber);
       }
 
+      const existingSub = db.submissions.find(
+        (s) => s.assessmentId === assessment.id && s.studentNisn === authUser.identifier
+      );
+      if (existingSub) {
+        await deleteExamDraft(assessment.id, authUser.identifier);
+        return res.json({ submission: redactSubmissionForStudent(existingSub) });
+      }
+
+      const existingDraft = await getExamDraft(assessment.id, authUser.identifier);
       const answerMap = new Map<string, StudentAnswerPayload>();
+      if (existingDraft?.answers) {
+        for (const [qId, ans] of Object.entries(existingDraft.answers)) {
+          answerMap.set(qId, ans);
+        }
+      }
       for (const ans of answers || []) {
         answerMap.set(ans.questionId, ans);
       }
@@ -1392,10 +1828,10 @@ export function createApiApp(): express.Express {
         studentNisn: authUser.identifier,
         studentName: authUser.name,
         className: authUser.className || '-',
-        startedAt: startedAt || new Date().toISOString(),
+        startedAt: existingDraft?.startedAt || startedAt || new Date().toISOString(),
         submittedAt: new Date().toISOString(),
         durationSeconds: Number(durationSeconds || 0),
-        violationCount: Number(violationCount || 0),
+        violationCount: Math.max(Number(violationCount || 0), existingDraft?.violationCount || 0),
         autoSubmittedBySecurity: Boolean(autoSubmittedBySecurity),
         isLocked: Boolean(autoSubmittedBySecurity),
         totalPointsEarned,
@@ -1409,7 +1845,8 @@ export function createApiApp(): express.Express {
       };
 
       await saveSubmission(record);
-      res.json({ submission: record });
+      await deleteExamDraft(assessment.id, authUser.identifier);
+      res.json({ submission: redactSubmissionForStudent(record) });
     } catch (err) {
       console.error('Submit exam error:', err);
       res.status(500).json({ error: 'Gagal menilai dan menyimpan hasil ujian.' });
@@ -1424,7 +1861,9 @@ export function createApiApp(): express.Express {
       let list = db.submissions;
 
       if (authUser.role === 'student') {
-        list = list.filter((s) => s.studentNisn === authUser.identifier);
+        list = list
+          .filter((s) => s.studentNisn === authUser.identifier)
+          .map(redactSubmissionForStudent);
       } else if (authUser.role === 'guru') {
         const assignedIds = new Set(
           db.assessments
@@ -1458,7 +1897,10 @@ export function createApiApp(): express.Express {
         }
       }
 
-      res.json({ submission });
+      res.json({
+        submission:
+          authUser.role === 'student' ? redactSubmissionForStudent(submission) : submission,
+      });
     } catch {
       res.status(500).json({ error: 'Gagal memuat rincian nilai.' });
     }
@@ -1540,6 +1982,7 @@ export function createApiApp(): express.Express {
         }
 
         const result = await deleteSubmissionById(existing.id);
+        await deleteExamDraft(existing.assessmentId, existing.studentNisn);
         res.json({
           ok: true,
           resetSubmissionId: existing.id,

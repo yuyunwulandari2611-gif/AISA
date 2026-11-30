@@ -13,6 +13,7 @@ import {
   LogOut,
   Plus,
   Power,
+  RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
@@ -103,6 +104,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [backupFeedback, setBackupFeedback] = useState<string | null>(null);
   const [confirmResetSub, setConfirmResetSub] = useState<SubmissionRecord | null>(null);
   const [resettingSubId, setResettingSubId] = useState<string | null>(null);
+  const [regradingScores, setRegradingScores] = useState(false);
   const [gradebookFeedback, setGradebookFeedback] = useState<{
     type: 'success' | 'warning' | 'error';
     text: string;
@@ -117,6 +119,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     type: 'success' | 'warning' | 'error';
     text: string;
   } | null>(null);
+  const [questionSyncFeedback, setQuestionSyncFeedback] = useState<string | null>(null);
   const [selectedAsmForQuestions, setSelectedAsmForQuestions] = useState<string | null>(null);
   const [asmQuestions, setAsmQuestions] = useState<Question[]>([]);
   const [questionEditorOpen, setQuestionEditorOpen] = useState(false);
@@ -478,6 +481,57 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleManualRegrade = async () => {
+    setRegradingScores(true);
+    setGradebookFeedback(null);
+    try {
+      const res = await authFetch('/api/submissions/regrade', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ assessmentId: gradeAssessmentFilter }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setGradebookFeedback({
+          type: 'error',
+          text: data.error || 'Gagal menghitung ulang skor jawaban siswa.',
+        });
+        return;
+      }
+      await refreshSubmissionsAndDrive();
+      if (selectedSubmission) {
+        const refreshed = await authFetch(
+          `/api/submissions/${encodeURIComponent(selectedSubmission.id)}`
+        );
+        if (refreshed.ok) {
+          const rJson = await refreshed.json().catch(() => ({}));
+          if (rJson.submission) {
+            setSelectedSubmission(rJson.submission);
+            const updatedScores: Record<string, number> = {};
+            (rJson.submission.gradedItems || []).forEach((item: any) => {
+              updatedScores[item.questionId] = item.earnedPoints;
+            });
+            setCalibratedScores(updatedScores);
+          }
+        }
+      }
+      setGradebookFeedback({
+        type: 'success',
+        text:
+          data.regradedCount > 0
+            ? `Skor ${data.regradedCount} peserta berhasil dihitung ulang otomatis sesuai kunci jawaban terbaru.`
+            : 'Belum ada data pengerjaan siswa pada paket asesmen yang dipilih.',
+      });
+    } catch {
+      setGradebookFeedback({
+        type: 'error',
+        text: 'Terjadi gangguan jaringan saat menghitung ulang skor.',
+      });
+    } finally {
+      setRegradingScores(false);
+    }
+  };
+
   const handleSaveAssessment = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setAssessmentError(null);
@@ -585,6 +639,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const handleSaveQuestion = async (question: Question) => {
+    setQuestionSyncFeedback(null);
     const res = await authFetch('/api/questions', {
       method: 'POST',
       headers: {
@@ -596,6 +651,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || 'Gagal menyimpan butir soal.');
     }
+    const savedJson = await res.json().catch(() => ({}));
     const qRes = await authFetch(`/api/questions/${question.assessmentId}`);
     const qJson = await qRes.json();
     const nextQuestions: Question[] = qJson.questions || [];
@@ -605,6 +661,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         a.id === question.assessmentId ? { ...a, questionCount: nextQuestions.length } : a
       )
     );
+    if (savedJson.regradedCount > 0) {
+      await refreshSubmissionsAndDrive();
+      setQuestionSyncFeedback(
+        `Perubahan soal & kunci tersimpan. Skor ${savedJson.regradedCount} peserta pada asesmen ini otomatis diperbarui sesuai kunci terbaru.`
+      );
+    }
   };
 
   const handleAddStudent = async (e: React.FormEvent) => {
@@ -1046,6 +1108,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
+                    disabled={regradingScores}
+                    onClick={handleManualRegrade}
+                    className="px-3.5 py-2 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 hover:bg-emerald-100 disabled:opacity-60 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${regradingScores ? 'animate-spin' : ''}`} />
+                    <span>{regradingScores ? 'Menghitung Ulang...' : 'Hitung Ulang Nilai'}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleExportCsv}
                     className="px-3.5 py-2 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                   >
@@ -1430,6 +1501,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       )}
                     </div>
                   </div>
+
+                  {questionSyncFeedback && (
+                    <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center justify-between gap-3">
+                      <span>{questionSyncFeedback}</span>
+                      <button
+                        type="button"
+                        onClick={() => setQuestionSyncFeedback(null)}
+                        className="text-emerald-800 font-semibold hover:underline shrink-0 cursor-pointer"
+                      >
+                        Tutup
+                      </button>
+                    </div>
+                  )}
 
                   {isAdmin && (
                     <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700">
@@ -2370,6 +2454,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             if (newAssets.length > 0) {
               setDriveAssets((prev) => [...newAssets, ...prev]);
             }
+            await refreshSubmissionsAndDrive();
           }}
           onClose={() => setImportModalOpen(false)}
         />
@@ -2648,9 +2733,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <button
                 type="button"
                 onClick={async () => {
-                  await authFetch(`/api/questions/${confirmDeleteQuestion.id}`, {
+                  const delRes = await authFetch(`/api/questions/${confirmDeleteQuestion.id}`, {
                     method: 'DELETE',
                   });
+                  const delJson = await delRes.json().catch(() => ({}));
                   setConfirmDeleteQuestion(null);
                   if (selectedAsmForQuestions) {
                     const qRes = await authFetch(`/api/questions/${selectedAsmForQuestions}`);
@@ -2663,6 +2749,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           ? { ...a, questionCount: nextQuestions.length }
                           : a
                       )
+                    );
+                  }
+                  if (delJson.regradedCount > 0) {
+                    await refreshSubmissionsAndDrive();
+                    setQuestionSyncFeedback(
+                      `Soal dihapus dan skor ${delJson.regradedCount} peserta otomatis disesuaikan.`
                     );
                   }
                 }}

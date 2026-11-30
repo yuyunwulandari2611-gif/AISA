@@ -1,19 +1,50 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, BookOpen, CheckCircle2, Clock, KeyRound, LogOut, ShieldAlert, X } from 'lucide-react';
-import type { Assessment, SafeQuestion, SessionUser, SiteSettings, SubmissionRecord } from '../types/cbt.ts';
+import {
+  ArrowRight,
+  BookOpen,
+  CheckCircle2,
+  Clock,
+  History,
+  KeyRound,
+  LogOut,
+  ShieldAlert,
+  X,
+} from 'lucide-react';
+import type {
+  Assessment,
+  ExamDraft,
+  SafeQuestion,
+  SessionUser,
+  SiteSettings,
+  SubmissionRecord,
+} from '../types/cbt.ts';
 import { authFetch } from '../lib/authClient.ts';
+import {
+  clearLocalExamDraft,
+  countAnsweredInMap,
+  loadLocalExamDraft,
+} from '../lib/examDraftStorage.ts';
 
 interface EnrichedAssessment extends Omit<Assessment, 'token'> {
   questionCount: number;
   submissionCount: number;
   mySubmission: SubmissionRecord | null;
+  hasDraft?: boolean;
+  draftAnsweredCount?: number;
+  draftRemainingSeconds?: number | null;
+  draftUpdatedAt?: string | null;
 }
 
 interface StudentDashboardProps {
   user: SessionUser;
   siteSettings?: SiteSettings | null;
   onLogout: () => void;
-  onStartExam: (assessment: Assessment, questions: SafeQuestion[], startedAt: string) => void;
+  onStartExam: (
+    assessment: Assessment,
+    questions: SafeQuestion[],
+    startedAt: string,
+    draft?: ExamDraft | null
+  ) => void;
   onViewResult: (submission: SubmissionRecord) => void;
 }
 
@@ -31,6 +62,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
   const [selectedAssessment, setSelectedAssessment] = useState<EnrichedAssessment | null>(null);
   const [tokenInput, setTokenInput] = useState('');
+  const [requireTokenOnResume, setRequireTokenOnResume] = useState(false);
   const [agreedIntegrity, setAgreedIntegrity] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [tokenError, setTokenError] = useState<string | null>(null);
@@ -44,7 +76,13 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       ]);
       const asmData = await asmRes.json();
       const subData = await subRes.json();
-      setAssessments(asmData.assessments || []);
+      const loadedAssessments: EnrichedAssessment[] = asmData.assessments || [];
+      for (const asm of loadedAssessments) {
+        if (asm.mySubmission) {
+          clearLocalExamDraft(user.identifier, asm.id);
+        }
+      }
+      setAssessments(loadedAssessments);
       setSubmissions(subData.submissions || []);
     } finally {
       setLoading(false);
@@ -58,14 +96,18 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const handleOpenStartModal = (asm: EnrichedAssessment) => {
     setSelectedAssessment(asm);
     setTokenInput('');
-    setAgreedIntegrity(false);
+    setRequireTokenOnResume(!asm.hasDraft);
+    setAgreedIntegrity(Boolean(asm.hasDraft));
     setTokenError(null);
   };
 
   const handleVerifyAndStart = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedAssessment) return;
-    if (!tokenInput.trim()) {
+
+    const isDirectResume = Boolean(selectedAssessment.hasDraft && !requireTokenOnResume);
+
+    if (!isDirectResume && !tokenInput.trim()) {
       setTokenError('Masukkan token ujian dari pengawas ruang.');
       return;
     }
@@ -86,6 +128,32 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         // Fallback allowed if iframe blocks fullscreen, exam room monitors visibility & focus
       }
 
+      if (isDirectResume) {
+        const resumeRes = await authFetch(`/api/assessments/${selectedAssessment.id}/resume`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+        });
+        const resumeData = await resumeRes.json().catch(() => ({}));
+        if (resumeRes.ok) {
+          onStartExam(
+            resumeData.assessment,
+            resumeData.questions,
+            resumeData.startedAt,
+            resumeData.draft || null
+          );
+          return;
+        }
+        if (resumeRes.status === 404) {
+          setRequireTokenOnResume(true);
+          setTokenError(
+            'Masukkan kembali token sesi ujian dari pengawas untuk melanjutkan jawaban yang tersimpan.'
+          );
+          return;
+        }
+        setTokenError(resumeData.error || 'Gagal melanjutkan sesi asesmen.');
+        return;
+      }
+
       const res = await authFetch(`/api/assessments/${selectedAssessment.id}/verify-token`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -99,7 +167,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         return;
       }
 
-      onStartExam(data.assessment, data.questions, data.startedAt);
+      onStartExam(data.assessment, data.questions, data.startedAt, data.draft || null);
     } catch {
       setTokenError('Gagal menghubungi server ujian.');
     } finally {
@@ -137,7 +205,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Riwayat Nilai
+              Riwayat Ujian
             </button>
           </nav>
 
@@ -213,6 +281,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             ) : (
               assessments.map((asm) => {
                 const sub = asm.mySubmission;
+                const localDraft = !sub ? loadLocalExamDraft(user.identifier, asm.id) : null;
+                const localAnswered = localDraft ? countAnsweredInMap(localDraft.answers) : 0;
+                const hasSavedSession = Boolean(!sub && (asm.hasDraft || localDraft));
+                const savedAnsweredCount = Math.max(asm.draftAnsweredCount || 0, localAnswered);
                 return (
                   <article
                     key={asm.id}
@@ -235,15 +307,26 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                         <span aria-hidden="true">·</span>
                         <span>Batas pelanggaran: {asm.maxViolations}x</span>
                       </div>
+                      {hasSavedSession && (
+                        <p className="text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5 inline-flex items-center gap-1.5">
+                          <History className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                          <span>
+                            Jawaban tersimpan: {savedAnsweredCount} dari {asm.questionCount} soal
+                            sudah terisi — lanjutkan tanpa mengulang
+                          </span>
+                        </p>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-4 shrink-0">
                       {sub ? (
-                        <div className="flex items-center gap-4">
+                        <div className="flex items-center gap-3">
                           <div className="text-right">
-                            <p className="text-xs text-slate-500">Nilai Instan</p>
-                            <p className="text-2xl font-bold text-emerald-700 font-mono tabular-nums">
-                              {sub.finalScore}
+                            <p className="text-xs font-semibold text-emerald-700">
+                              Sudah Dikumpulkan
+                            </p>
+                            <p className="text-[11px] text-slate-500 font-mono tabular-nums">
+                              {new Date(sub.submittedAt).toLocaleString('id-ID')}
                             </p>
                           </div>
                           <button
@@ -252,16 +335,20 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                             className="px-4 py-2.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
                           >
                             <CheckCircle2 className="w-4 h-4 text-emerald-700" />
-                            <span>Lihat Rincian Nilai</span>
+                            <span>Bukti Kumpul</span>
                           </button>
                         </div>
                       ) : (
                         <button
                           type="button"
                           onClick={() => handleOpenStartModal(asm)}
-                          className="px-5 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
+                          className={`px-5 py-2.5 text-white text-sm font-semibold rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer ${
+                            hasSavedSession
+                              ? 'bg-amber-600 hover:bg-amber-700'
+                              : 'bg-emerald-700 hover:bg-emerald-800'
+                          }`}
                         >
-                          <span>Mulai Asesmen</span>
+                          <span>{hasSavedSession ? 'Lanjutkan Asesmen' : 'Mulai Asesmen'}</span>
                           <ArrowRight className="w-4 h-4" />
                         </button>
                       )}
@@ -274,28 +361,28 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         ) : (
           <section className="space-y-4">
             <h2 className="text-lg font-semibold text-slate-900">
-              Riwayat Nilai Asesmen Saya
+              Riwayat Pengerjaan Asesmen Saya
             </h2>
 
             {submissions.length === 0 ? (
               <div className="bg-white border border-slate-200 rounded-xl p-12 text-center">
                 <p className="text-sm font-medium text-slate-900">
-                  Belum ada riwayat nilai tersimpan.
+                  Belum ada riwayat pengerjaan tersimpan.
                 </p>
                 <p className="text-xs text-slate-500 mt-1">
-                  Nilai akan muncul secara instan setelah Anda menyelesaikan ujian.
+                  Bukti pengumpulan akan tercatat di sini setelah Anda menyelesaikan ujian. Rekap
+                  nilai dikelola langsung oleh guru atau admin.
                 </p>
               </div>
             ) : (
-              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-semibold text-slate-600">
                       <th className="py-3 px-4">Asesmen</th>
                       <th className="py-3 px-4">Waktu Kumpul</th>
-                      <th className="py-3 px-4 text-right">Pelanggaran</th>
-                      <th className="py-3 px-4 text-right">Nilai</th>
-                      <th className="py-3 px-4">Predikat</th>
+                      <th className="py-3 px-4 text-right">Keamanan</th>
+                      <th className="py-3 px-4">Status</th>
                       <th className="py-3 px-4 text-right">Aksi</th>
                     </tr>
                   </thead>
@@ -317,17 +404,16 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                             </span>
                           )}
                         </td>
-                        <td className="py-3.5 px-4 text-right font-mono tabular-nums font-bold text-slate-900">
-                          {sub.finalScore}
+                        <td className="py-3.5 px-4 text-xs font-medium text-emerald-700">
+                          {sub.isLocked ? 'Terkunci Otomatis' : 'Sudah Dikumpulkan'}
                         </td>
-                        <td className="py-3.5 px-4 text-xs text-slate-700">{sub.predicate}</td>
                         <td className="py-3.5 px-4 text-right">
                           <button
                             type="button"
                             onClick={() => onViewResult(sub)}
                             className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
                           >
-                            Buka Transkrip
+                            Bukti Kumpul
                           </button>
                         </td>
                       </tr>
@@ -385,25 +471,45 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             </div>
 
             <form onSubmit={handleVerifyAndStart} className="space-y-4">
-              <div>
-                <label
-                  htmlFor="exam-token-input"
-                  className="block text-sm font-medium text-slate-800 mb-1.5"
-                >
-                  Token Sesi Ujian
-                </label>
-                <div className="relative">
-                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    id="exam-token-input"
-                    type="text"
-                    value={tokenInput}
-                    onChange={(e) => setTokenInput(e.target.value.toUpperCase())}
-                    placeholder="Masukkan token sesi ujian dari pengawas"
-                    className="w-full pl-10 pr-4 py-2.5 text-sm font-mono uppercase tracking-wider bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-700/20 focus:border-emerald-700"
-                  />
+              {selectedAssessment.hasDraft && !requireTokenOnResume ? (
+                <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs leading-relaxed">
+                  <p className="font-semibold mb-0.5">Sesi Tersimpan Ditemukan</p>
+                  <p>
+                    Jawaban Anda sebelumnya (
+                    <strong>
+                      {Math.max(
+                        selectedAssessment.draftAnsweredCount || 0,
+                        countAnsweredInMap(
+                          loadLocalExamDraft(user.identifier, selectedAssessment.id)?.answers
+                        )
+                      )}{' '}
+                      dari {selectedAssessment.questionCount} soal
+                    </strong>
+                    ) tetap aman tersimpan. Anda dapat langsung melanjutkan tanpa mengulang dari
+                    awal.
+                  </p>
                 </div>
-              </div>
+              ) : (
+                <div>
+                  <label
+                    htmlFor="exam-token-input"
+                    className="block text-sm font-medium text-slate-800 mb-1.5"
+                  >
+                    Token Sesi Ujian
+                  </label>
+                  <div className="relative">
+                    <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      id="exam-token-input"
+                      type="text"
+                      value={tokenInput}
+                      onChange={(e) => setTokenInput(e.target.value.toUpperCase())}
+                      placeholder="Masukkan token sesi ujian dari pengawas"
+                      className="w-full pl-10 pr-4 py-2.5 text-sm font-mono uppercase tracking-wider bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-700/20 focus:border-emerald-700"
+                    />
+                  </div>
+                </div>
+              )}
 
               <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">
                 <input
@@ -437,7 +543,11 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                   disabled={verifying}
                   className="px-5 py-2.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 rounded-lg cursor-pointer"
                 >
-                  {verifying ? 'Memuat Soal...' : 'Aktifkan Mode Terkunci & Mulai'}
+                  {verifying
+                    ? 'Memuat Soal...'
+                    : selectedAssessment.hasDraft && !requireTokenOnResume
+                      ? 'Lanjutkan Ujian Sekarang'
+                      : 'Aktifkan Mode Terkunci & Mulai'}
                 </button>
               </div>
             </form>

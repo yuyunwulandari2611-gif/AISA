@@ -53,6 +53,7 @@ export function gradeQuestion(
       studentAnswerText: selectedOpt
         ? `${selectedOpt.label}. ${selectedOpt.text}`
         : 'Tidak dijawab',
+      ...(answer ? { rawAnswer: answer } : {}),
       maxPoints,
       earnedPoints: earned,
       status: isCorrect ? 'correct' : 'incorrect',
@@ -79,6 +80,7 @@ export function gradeQuestion(
         domain: question.domain,
         prompt: question.prompt,
         studentAnswerText: 'Tidak dijawab',
+        ...(answer ? { rawAnswer: answer } : {}),
         maxPoints,
         earnedPoints: 0,
         status: 'incorrect',
@@ -110,6 +112,7 @@ export function gradeQuestion(
       domain: question.domain,
       prompt: question.prompt,
       studentAnswerText: selectedLabels.join(' | '),
+      ...(answer ? { rawAnswer: answer } : {}),
       maxPoints,
       earnedPoints: earned,
       status,
@@ -169,6 +172,7 @@ export function gradeQuestion(
         domain: question.domain,
         prompt: question.prompt,
         studentAnswerText: 'Tidak dijawab',
+        ...(answer ? { rawAnswer: answer } : {}),
         maxPoints,
         earnedPoints: 0,
         status: 'incorrect',
@@ -194,6 +198,7 @@ export function gradeQuestion(
       domain: question.domain,
       prompt: question.prompt,
       studentAnswerText: summaryParts.join(' | '),
+      ...(answer ? { rawAnswer: answer } : {}),
       maxPoints,
       earnedPoints: earned,
       status,
@@ -227,6 +232,7 @@ export function gradeQuestion(
         domain: question.domain,
         prompt: question.prompt,
         studentAnswerText: 'Tidak dijawab',
+        ...(answer ? { rawAnswer: answer } : {}),
         maxPoints,
         earnedPoints: 0,
         status: 'incorrect',
@@ -250,6 +256,7 @@ export function gradeQuestion(
       domain: question.domain,
       prompt: question.prompt,
       studentAnswerText: rawShort,
+      ...(answer ? { rawAnswer: answer } : {}),
       maxPoints,
       earnedPoints: isCorrect ? maxPoints : 0,
       status: isCorrect ? 'correct' : 'incorrect',
@@ -274,6 +281,7 @@ export function gradeQuestion(
       domain: question.domain,
       prompt: question.prompt,
       studentAnswerText: 'Tidak dijawab',
+      ...(answer ? { rawAnswer: answer } : {}),
       maxPoints,
       earnedPoints: 0,
       status: 'incorrect',
@@ -320,6 +328,7 @@ export function gradeQuestion(
     domain: question.domain,
     prompt: question.prompt,
     studentAnswerText: rawEssay,
+    ...(answer ? { rawAnswer: answer } : {}),
     maxPoints,
     earnedPoints: earned,
     status: 'auto_rubric',
@@ -356,4 +365,151 @@ export function computeDomainBreakdown(items: GradedQuestionResult[]) {
     max: val.max,
     percentage: val.max > 0 ? Math.round((val.earned / val.max) * 100) : 0,
   }));
+}
+
+export function hasQuestionScoringChanged(prevQ: Question | undefined, nextQ: Question): boolean {
+  if (!prevQ) return true;
+  if (prevQ.type !== nextQ.type) return true;
+  if ((prevQ.correctOptionId || '') !== (nextQ.correctOptionId || '')) return true;
+  if (JSON.stringify(prevQ.correctOptionIds || []) !== JSON.stringify(nextQ.correctOptionIds || [])) {
+    return true;
+  }
+  if (JSON.stringify(prevQ.essayKeywords || []) !== JSON.stringify(nextQ.essayKeywords || [])) {
+    return true;
+  }
+  if ((prevQ.essaySampleAnswer || '') !== (nextQ.essaySampleAnswer || '')) return true;
+  if (Number(prevQ.maxPoints || 10) !== Number(nextQ.maxPoints || 10)) return true;
+  if (JSON.stringify(prevQ.categoryLabels || []) !== JSON.stringify(nextQ.categoryLabels || [])) {
+    return true;
+  }
+  const prevOpts = (prevQ.options || []).map((o) => ({ id: o.id, label: o.label, text: o.text }));
+  const nextOpts = (nextQ.options || []).map((o) => ({ id: o.id, label: o.label, text: o.text }));
+  if (JSON.stringify(prevOpts) !== JSON.stringify(nextOpts)) return true;
+  return false;
+}
+
+export function extractRawAnswerFromGradedItem(
+  item: GradedQuestionResult,
+  question: Question
+): StudentAnswerPayload | undefined {
+  if (item.rawAnswer) {
+    return { ...item.rawAnswer, questionId: question.id };
+  }
+  const text = (item.studentAnswerText || '').trim();
+  if (!text || text === 'Tidak dijawab') {
+    return { questionId: question.id };
+  }
+
+  if (question.type === 'pg') {
+    const exactOpt = question.options.find((o) => `${o.label}. ${o.text}` === text);
+    if (exactOpt) {
+      return { questionId: question.id, selectedOptionId: exactOpt.id };
+    }
+    const labelMatch = text.match(/^([A-Za-z0-9]+)\.\s/);
+    if (labelMatch) {
+      const byLabel = question.options.find(
+        (o) => o.label.toUpperCase() === labelMatch[1].toUpperCase()
+      );
+      if (byLabel) {
+        return { questionId: question.id, selectedOptionId: byLabel.id };
+      }
+    }
+    return { questionId: question.id };
+  }
+
+  if (question.type === 'pgk') {
+    const parts = text.split(' | ').map((s) => s.trim()).filter(Boolean);
+    const selectedIds = new Set<string>();
+    for (const part of parts) {
+      const exactOpt = question.options.find((o) => `${o.label}. ${o.text}` === part);
+      if (exactOpt) {
+        selectedIds.add(exactOpt.id);
+        continue;
+      }
+      const labelMatch = part.match(/^([A-Za-z0-9]+)\.\s/);
+      if (labelMatch) {
+        const byLabel = question.options.find(
+          (o) => o.label.toUpperCase() === labelMatch[1].toUpperCase()
+        );
+        if (byLabel) selectedIds.add(byLabel.id);
+      }
+    }
+    return { questionId: question.id, selectedOptionIds: Array.from(selectedIds) };
+  }
+
+  if (question.type === 'pgk_kategori') {
+    const labels: [string, string] =
+      question.categoryLabels ||
+      question.options.find((o) => Array.isArray(o.categoryPair))?.categoryPair || [
+        'Sesuai',
+        'Tidak Sesuai',
+      ];
+    const parts = text.split(' | ').map((s) => s.trim()).filter(Boolean);
+    const categoryAnswers: Record<string, 'A' | 'B'> = {};
+    for (const stmt of question.options || []) {
+      const prefix = `${stmt.label}: `;
+      const seg = parts.find((p) => p.startsWith(prefix));
+      if (!seg) continue;
+      const val = seg.slice(prefix.length).trim();
+      if (val === labels[0]) {
+        categoryAnswers[stmt.id] = 'A';
+      } else if (val === labels[1]) {
+        categoryAnswers[stmt.id] = 'B';
+      }
+    }
+    return { questionId: question.id, categoryAnswers };
+  }
+
+  if (question.type === 'isian') {
+    return { questionId: question.id, shortAnswerText: text };
+  }
+
+  return { questionId: question.id, essayText: text };
+}
+
+export function regradeSubmissionRecord(
+  submission: SubmissionRecord,
+  questions: Question[],
+  options?: { changedQuestionIds?: Set<string>; forceAll?: boolean }
+): SubmissionRecord {
+  const sortedQuestions = [...questions].sort((a, b) => a.orderNumber - b.orderNumber);
+  const existingItemMap = new Map(submission.gradedItems.map((i) => [i.questionId, i]));
+
+  const nextItems: GradedQuestionResult[] = sortedQuestions.map((q) => {
+    const prevItem = existingItemMap.get(q.id);
+    const rawAnswer = prevItem ? extractRawAnswerFromGradedItem(prevItem, q) : undefined;
+    const isManualScore = prevItem?.status === 'teacher_adjusted';
+    const isTargetedChange = Boolean(options?.changedQuestionIds?.has(q.id));
+
+    if (prevItem && isManualScore && !options?.forceAll && !isTargetedChange) {
+      const nextMax = Number(q.maxPoints || 10);
+      return {
+        ...prevItem,
+        orderNumber: q.orderNumber,
+        domain: q.domain,
+        prompt: q.prompt,
+        maxPoints: nextMax,
+        earnedPoints: Math.min(nextMax, Math.max(0, Number(prevItem.earnedPoints || 0))),
+        ...(rawAnswer ? { rawAnswer } : {}),
+      };
+    }
+
+    return gradeQuestion(q, rawAnswer);
+  });
+
+  const totalPointsEarned =
+    Math.round(nextItems.reduce((acc, i) => acc + i.earnedPoints, 0) * 100) / 100;
+  const totalPointsMax = nextItems.reduce((acc, i) => acc + i.maxPoints, 0);
+  const finalScore =
+    totalPointsMax > 0 ? Math.round((totalPointsEarned / totalPointsMax) * 1000) / 10 : 0;
+
+  return {
+    ...submission,
+    gradedItems: nextItems,
+    totalPointsEarned,
+    totalPointsMax,
+    finalScore,
+    predicate: computePredicate(finalScore),
+    domainBreakdown: computeDomainBreakdown(nextItems),
+  };
 }

@@ -150,11 +150,28 @@ BEGIN
   END IF;
 END $$;
 
+CREATE TABLE IF NOT EXISTS public.exam_drafts (
+  id TEXT PRIMARY KEY,
+  assessment_id TEXT NOT NULL REFERENCES public.assessments(id) ON DELETE CASCADE,
+  student_id TEXT NOT NULL,
+  student_nisn TEXT NOT NULL,
+  started_at TIMESTAMPTZ NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  question_order JSONB NOT NULL DEFAULT '[]'::jsonb,
+  option_orders JSONB NOT NULL DEFAULT '{}'::jsonb,
+  current_index INTEGER NOT NULL DEFAULT 0,
+  remaining_seconds INTEGER NOT NULL DEFAULT 0,
+  violation_count INTEGER NOT NULL DEFAULT 0,
+  answers JSONB NOT NULL DEFAULT '{}'::jsonb,
+  flagged JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
 CREATE INDEX IF NOT EXISTS idx_questions_assessment ON public.questions(assessment_id);
 CREATE INDEX IF NOT EXISTS idx_assessments_teacher ON public.assessments(assigned_teacher_id);
 CREATE INDEX IF NOT EXISTS idx_submissions_assessment ON public.submissions(assessment_id);
 CREATE INDEX IF NOT EXISTS idx_submissions_student ON public.submissions(student_nisn);
 CREATE INDEX IF NOT EXISTS idx_logs_assessment ON public.anti_cheat_logs(assessment_id);
+CREATE INDEX IF NOT EXISTS idx_exam_drafts_student ON public.exam_drafts(assessment_id, student_nisn);
 
 -- Pastikan role backend (service_role / SUPABASE_SECRET_KEY) memiliki izin penuh ke seluruh tabel
 GRANT USAGE ON SCHEMA public TO service_role;

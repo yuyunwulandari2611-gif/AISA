@@ -7,6 +7,7 @@ import { StudentDashboard } from './components/StudentDashboard.tsx';
 import { setAuthToken } from './lib/authClient.ts';
 import type {
   Assessment,
+  ExamDraft,
   SafeQuestion,
   SessionUser,
   SiteSettings,
@@ -23,6 +24,7 @@ export default function App() {
   const [activeAssessment, setActiveAssessment] = useState<Assessment | null>(null);
   const [activeQuestions, setActiveQuestions] = useState<SafeQuestion[]>([]);
   const [examStartedAt, setExamStartedAt] = useState<string>('');
+  const [activeDraft, setActiveDraft] = useState<ExamDraft | null>(null);
   const [activeResult, setActiveResult] = useState<SubmissionRecord | null>(null);
 
   const fetchSiteSettings = async () => {
@@ -62,6 +64,7 @@ export default function App() {
     setUser(null);
     setActiveAssessment(null);
     setActiveQuestions([]);
+    setActiveDraft(null);
     setActiveResult(null);
     setView('login');
     if (!siteSettings) {
@@ -72,11 +75,13 @@ export default function App() {
   const handleStartExam = (
     assessment: Assessment,
     questions: SafeQuestion[],
-    startedAt: string
+    startedAt: string,
+    draft?: ExamDraft | null
   ) => {
     setActiveAssessment(assessment);
     setActiveQuestions(questions);
     setExamStartedAt(startedAt);
+    setActiveDraft(draft || null);
     setView('exam_room');
   };
 
@@ -84,6 +89,7 @@ export default function App() {
     setActiveResult(result);
     setActiveAssessment(null);
     setActiveQuestions([]);
+    setActiveDraft(null);
     setView('exam_result');
   };
 
@@ -113,6 +119,7 @@ export default function App() {
         assessment={activeAssessment}
         questions={activeQuestions}
         startedAt={examStartedAt}
+        initialDraft={activeDraft}
         onSubmitted={handleExamSubmitted}
       />
     );

@@ -112,6 +112,22 @@ export interface StudentAnswerPayload {
   essayText?: string;
 }
 
+export interface ExamDraft {
+  id: string;
+  assessmentId: string;
+  studentId: string;
+  studentNisn: string;
+  startedAt: string;
+  updatedAt: string;
+  questionOrder: string[];
+  optionOrders?: Record<string, string[]>;
+  currentIndex: number;
+  remainingSeconds: number;
+  violationCount: number;
+  answers: Record<string, StudentAnswerPayload>;
+  flagged: Record<string, boolean>;
+}
+
 export interface GradedQuestionResult {
   questionId: string;
   orderNumber: number;
@@ -119,6 +135,7 @@ export interface GradedQuestionResult {
   domain: QuestionDomain;
   prompt: string;
   studentAnswerText: string;
+  rawAnswer?: StudentAnswerPayload;
   maxPoints: number;
   earnedPoints: number;
   status: 'correct' | 'partial' | 'incorrect' | 'auto_rubric' | 'teacher_adjusted';

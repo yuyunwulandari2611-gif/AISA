@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -14,12 +14,19 @@ import {
 import type {
   AntiCheatLog,
   Assessment,
+  ExamDraft,
   SafeQuestion,
   SessionUser,
   StudentAnswerPayload,
   SubmissionRecord,
 } from '../types/cbt.ts';
 import { authFetch } from '../lib/authClient.ts';
+import {
+  clearLocalExamDraft,
+  countAnsweredInMap,
+  loadLocalExamDraft,
+  saveLocalExamDraft,
+} from '../lib/examDraftStorage.ts';
 import {
   BidiParagraphs,
   formatContextualNumber,
@@ -33,6 +40,7 @@ interface ExamRoomProps {
   assessment: Assessment;
   questions: SafeQuestion[];
   startedAt: string;
+  initialDraft?: ExamDraft | null;
   onSubmitted: (result: SubmissionRecord) => void;
 }
 
@@ -41,15 +49,80 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
   assessment,
   questions,
   startedAt,
+  initialDraft,
   onSubmitted,
 }) => {
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const [answers, setAnswers] = useState<Record<string, StudentAnswerPayload>>({});
-  const [flagged, setFlagged] = useState<Record<string, boolean>>({});
-  const [secondsLeft, setSecondsLeft] = useState(
-    Math.max(1, Number(assessment.durationMinutes) || 45) * 60
+  const restoredSession = useMemo(() => {
+    const maxDurationSec = Math.max(1, Number(assessment.durationMinutes) || 45) * 60;
+    const rawLocalDraft = loadLocalExamDraft(user.identifier, assessment.id);
+    const serverTime = initialDraft?.updatedAt ? Date.parse(initialDraft.updatedAt) : 0;
+    const initialStartMs = initialDraft?.startedAt ? Date.parse(initialDraft.startedAt) : 0;
+    const localTime = rawLocalDraft?.updatedAt ? Date.parse(rawLocalDraft.updatedAt) : 0;
+    const localDraft =
+      rawLocalDraft &&
+      (!initialDraft ||
+        rawLocalDraft.startedAt === initialDraft.startedAt ||
+        localTime >= initialStartMs)
+        ? rawLocalDraft
+        : null;
+    const localIsNewer = Boolean(localDraft && (!initialDraft || localTime >= serverTime));
+
+    const mergedAnswers: Record<string, StudentAnswerPayload> = {
+      ...(initialDraft?.answers || {}),
+    };
+    if (localDraft?.answers) {
+      for (const [qId, ans] of Object.entries(localDraft.answers)) {
+        if (localIsNewer || !mergedAnswers[qId]) {
+          mergedAnswers[qId] = ans;
+        }
+      }
+    }
+
+    const mergedFlagged: Record<string, boolean> = localIsNewer
+      ? { ...(initialDraft?.flagged || {}), ...(localDraft?.flagged || {}) }
+      : { ...(localDraft?.flagged || {}), ...(initialDraft?.flagged || {}) };
+
+    const rawIndex = localIsNewer
+      ? (localDraft?.currentIndex ?? 0)
+      : (initialDraft?.currentIndex ?? 0);
+    const maxIndex = Math.max(0, questions.length - 1);
+    const clampedIndex = Math.min(maxIndex, Math.max(0, rawIndex));
+
+    const candidateSeconds = localIsNewer
+      ? localDraft?.remainingSeconds
+      : (initialDraft?.remainingSeconds ?? localDraft?.remainingSeconds);
+    const secondsLeft =
+      typeof candidateSeconds === 'number' && candidateSeconds > 0
+        ? Math.min(maxDurationSec, Math.max(10, candidateSeconds))
+        : maxDurationSec;
+
+    const violationCount = Math.max(
+      initialDraft?.violationCount || 0,
+      localDraft?.violationCount || 0
+    );
+
+    const restoredAnswersCount = countAnsweredInMap(mergedAnswers);
+    return {
+      answers: mergedAnswers,
+      flagged: mergedFlagged,
+      currentIndex: clampedIndex,
+      secondsLeft,
+      violationCount,
+      restoredAnswersCount,
+    };
+  }, [assessment.durationMinutes, assessment.id, initialDraft, questions.length, user.identifier]);
+
+  const [currentIndex, setCurrentIndex] = useState(restoredSession.currentIndex);
+  const [answers, setAnswers] = useState<Record<string, StudentAnswerPayload>>(
+    restoredSession.answers
   );
-  const [violationCount, setViolationCount] = useState(0);
+  const [flagged, setFlagged] = useState<Record<string, boolean>>(restoredSession.flagged);
+  const [secondsLeft, setSecondsLeft] = useState(restoredSession.secondsLeft);
+  const [violationCount, setViolationCount] = useState(restoredSession.violationCount);
+  const [saveState, setSaveState] = useState<'saved' | 'saving' | 'offline'>('saved');
+  const [showRestoredNotice, setShowRestoredNotice] = useState(
+    restoredSession.restoredAnswersCount > 0
+  );
   const [securityWarning, setSecurityWarning] = useState<string | null>(null);
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -59,19 +132,131 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
 
   const submittedRef = useRef(false);
   const submittingRef = useRef(false);
-  const answersRef = useRef<Record<string, StudentAnswerPayload>>({});
+  const answersRef = useRef<Record<string, StudentAnswerPayload>>(restoredSession.answers);
+  const flaggedRef = useRef<Record<string, boolean>>(restoredSession.flagged);
+  const currentIndexRef = useRef(restoredSession.currentIndex);
+  const secondsLeftRef = useRef(restoredSession.secondsLeft);
   const showSubmitConfirmRef = useRef(false);
-  const violationCountRef = useRef(0);
+  const violationCountRef = useRef(restoredSession.violationCount);
   const lastViolationTimeRef = useRef(0);
   const startMsRef = useRef(Date.now());
+  const draftSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     answersRef.current = answers;
   }, [answers]);
 
   useEffect(() => {
+    flaggedRef.current = flagged;
+  }, [flagged]);
+
+  useEffect(() => {
+    currentIndexRef.current = currentIndex;
+  }, [currentIndex]);
+
+  useEffect(() => {
+    secondsLeftRef.current = secondsLeft;
+  }, [secondsLeft]);
+
+  useEffect(() => {
     showSubmitConfirmRef.current = showSubmitConfirm;
   }, [showSubmitConfirm]);
+
+  const persistLocalSnapshot = useCallback(() => {
+    if (submittedRef.current) return;
+    saveLocalExamDraft(user.identifier, assessment.id, {
+      assessmentId: assessment.id,
+      studentNisn: user.identifier,
+      startedAt,
+      updatedAt: new Date().toISOString(),
+      currentIndex: currentIndexRef.current,
+      remainingSeconds: secondsLeftRef.current,
+      violationCount: violationCountRef.current,
+      answers: answersRef.current,
+      flagged: flaggedRef.current,
+    });
+  }, [assessment.id, startedAt, user.identifier]);
+
+  const syncDraftToServer = useCallback(
+    async (keepalive = false) => {
+      if (submittedRef.current) return;
+      persistLocalSnapshot();
+      if (!keepalive) {
+        setSaveState('saving');
+      }
+      try {
+        const res = await authFetch('/api/exam/draft', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          keepalive,
+          body: JSON.stringify({
+            assessmentId: assessment.id,
+            startedAt,
+            currentIndex: currentIndexRef.current,
+            remainingSeconds: secondsLeftRef.current,
+            violationCount: violationCountRef.current,
+            answers: answersRef.current,
+            flagged: flaggedRef.current,
+          }),
+        });
+        if (!keepalive) {
+          setSaveState(res.ok ? 'saved' : 'offline');
+        }
+      } catch {
+        if (!keepalive) {
+          setSaveState('offline');
+        }
+      }
+    },
+    [assessment.id, persistLocalSnapshot, startedAt]
+  );
+
+  // Persist immediately to localStorage + debounce sync to server whenever answers, flags, or position change
+  useEffect(() => {
+    if (submittedRef.current) return;
+    persistLocalSnapshot();
+    if (draftSyncTimerRef.current) {
+      clearTimeout(draftSyncTimerRef.current);
+    }
+    draftSyncTimerRef.current = setTimeout(() => {
+      syncDraftToServer(false);
+    }, 450);
+
+    return () => {
+      if (draftSyncTimerRef.current) {
+        clearTimeout(draftSyncTimerRef.current);
+      }
+    };
+  }, [answers, flagged, currentIndex, persistLocalSnapshot, syncDraftToServer]);
+
+  // Periodic server heartbeat (every 15s) + flush on pagehide/beforeunload
+  useEffect(() => {
+    const heartbeat = setInterval(() => {
+      syncDraftToServer(false);
+    }, 15000);
+
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (submittedRef.current) return;
+      persistLocalSnapshot();
+      syncDraftToServer(true);
+      e.preventDefault();
+      e.returnValue = '';
+    };
+
+    const onPageHide = () => {
+      if (submittedRef.current) return;
+      persistLocalSnapshot();
+      syncDraftToServer(true);
+    };
+
+    window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      clearInterval(heartbeat);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [persistLocalSnapshot, syncDraftToServer]);
 
   const currentQuestion = questions[currentIndex];
 
@@ -114,6 +299,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.submission) {
+          clearLocalExamDraft(user.identifier, assessment.id);
           if (document.fullscreenElement && document.exitFullscreen) {
             await document.exitFullscreen().catch(() => {});
           }
@@ -138,7 +324,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
         setSubmitting(false);
       }
     },
-    [assessment.id, onSubmitted, questions, startedAt]
+    [assessment.id, onSubmitted, questions, startedAt, user.identifier]
   );
 
   const recordViolation = useCallback(
@@ -200,6 +386,8 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
   useEffect(() => {
     const onVisibilityChange = () => {
       if (document.hidden) {
+        persistLocalSnapshot();
+        syncDraftToServer(true);
         recordViolation('TAB_SWITCH', 'Terdeteksi berpindah tab atau menyembunyikan jendela ujian.');
       }
     };
@@ -270,7 +458,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
       document.removeEventListener('paste', onCopyCutPaste);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [recordViolation]);
+  }, [persistLocalSnapshot, recordViolation, syncDraftToServer]);
 
   const formatTimer = (sec: number) => {
     const mins = Math.floor(sec / 60);
@@ -411,6 +599,25 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
           </div>
         </div>
       </header>
+
+      {/* Restored Session Banner */}
+      {showRestoredNotice && (
+        <div className="bg-emerald-50 border-b border-emerald-200 px-4 sm:px-6 py-2.5">
+          <div className="max-w-[1440px] mx-auto flex items-center justify-between gap-4 text-xs text-emerald-900">
+            <span>
+              Sesi ujian sebelumnya berhasil dipulihkan ({restoredSession.restoredAnswersCount} dari{' '}
+              {questions.length} soal sudah terisi dan tersimpan otomatis).
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowRestoredNotice(false)}
+              className="text-emerald-800 hover:text-emerald-950 font-semibold shrink-0 cursor-pointer"
+            >
+              Tutup
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Two-Zone Split AKM Exam Workspace */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -819,8 +1026,17 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
 
           {/* Question Navigator Grid */}
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <p className="text-xs font-semibold text-slate-800">Navigasi Nomor Soal</p>
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-semibold text-slate-800">Navigasi Nomor Soal</p>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  {saveState === 'saving'
+                    ? 'Menyimpan jawaban...'
+                    : saveState === 'offline'
+                      ? 'Tersimpan di perangkat (menunggu jaringan)'
+                      : 'Jawaban tersimpan otomatis'}
+                </p>
+              </div>
               <p className="text-xs text-slate-500 font-mono tabular-nums">
                 {answeredCount}/{questions.length} Terjawab
               </p>
@@ -913,8 +1129,8 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
           <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 shadow-xl">
             <h3 className="text-lg font-bold text-slate-900">Kumpulkan Jawaban Ujian?</h3>
             <p className="text-sm text-slate-600 mt-1.5">
-              Setelah dikumpulkan, sistem penilaian otomatis akan langsung menghitung skor dan
-              menyimpannya ke database nilai instan.
+              Setelah dikumpulkan, seluruh jawaban Anda akan tersimpan ke sistem dan direkap oleh
+              guru pengampu. Pastikan semua soal telah diperiksa.
             </p>
             <div className="mt-4 p-4 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1.5 font-mono tabular-nums">
               <div className="flex justify-between">

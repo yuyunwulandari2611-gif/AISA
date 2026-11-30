@@ -7,6 +7,7 @@ import type {
   AntiCheatLog,
   Assessment,
   DriveAsset,
+  ExamDraft,
   IntegrationStatus,
   Question,
   SiteSettings,
@@ -28,6 +29,7 @@ export interface DatabaseSchema {
   students: StudentAccount[];
   admins: AdminAccount[];
   submissions: SubmissionRecord[];
+  examDrafts: ExamDraft[];
   antiCheatLogs: AntiCheatLog[];
   driveAssets: DriveAsset[];
   siteSettings: SiteSettings;
@@ -100,6 +102,7 @@ function createEmptyStore(): DatabaseSchema {
     assessments: [],
     questions: [],
     submissions: [],
+    examDrafts: [],
     antiCheatLogs: [],
     driveAssets: [],
     siteSettings: { ...DEFAULT_SITE_SETTINGS },
@@ -146,6 +149,7 @@ function ensureLocalStore(): DatabaseSchema {
     assessments: Array.isArray(parsed.assessments) ? parsed.assessments : [],
     questions: Array.isArray(parsed.questions) ? parsed.questions : [],
     submissions: Array.isArray(parsed.submissions) ? parsed.submissions : [],
+    examDrafts: Array.isArray(parsed.examDrafts) ? parsed.examDrafts : [],
     antiCheatLogs: Array.isArray(parsed.antiCheatLogs) ? parsed.antiCheatLogs : [],
     driveAssets: Array.isArray(parsed.driveAssets) ? parsed.driveAssets : [],
     siteSettings: parsed.siteSettings
@@ -189,6 +193,8 @@ const DRIVE_ASSET_COLUMNS =
   'id,name,mime_type,media_kind,size_bytes,url,drive_file_id,source,uploaded_by,created_at';
 const SITE_SETTINGS_COLUMNS =
   'id,app_name,school_name,tagline,eyebrow_text,hero_title,hero_subtitle,login_heading,logo_url,background_image_url,show_quick_demo,updated_at';
+const EXAM_DRAFT_COLUMNS =
+  'id,assessment_id,student_id,student_nisn,started_at,updated_at,question_order,option_orders,current_index,remaining_seconds,violation_count,answers,flagged';
 
 const EXPECTED_SUPABASE_TABLES = [
   'assessments',
@@ -800,6 +806,43 @@ function mapSubmissionToDb(s: SubmissionRecord) {
   };
 }
 
+function mapExamDraftFromDb(row: Record<string, any>): ExamDraft {
+  return {
+    id: String(row.id),
+    assessmentId: String(row.assessment_id),
+    studentId: String(row.student_id),
+    studentNisn: String(row.student_nisn),
+    startedAt: String(row.started_at),
+    updatedAt: String(row.updated_at),
+    questionOrder: Array.isArray(row.question_order) ? row.question_order : [],
+    optionOrders:
+      row.option_orders && typeof row.option_orders === 'object' ? row.option_orders : undefined,
+    currentIndex: Number(row.current_index || 0),
+    remainingSeconds: Number(row.remaining_seconds || 0),
+    violationCount: Number(row.violation_count || 0),
+    answers: row.answers && typeof row.answers === 'object' ? row.answers : {},
+    flagged: row.flagged && typeof row.flagged === 'object' ? row.flagged : {},
+  };
+}
+
+function mapExamDraftToDb(d: ExamDraft) {
+  return {
+    id: d.id,
+    assessment_id: d.assessmentId,
+    student_id: d.studentId,
+    student_nisn: d.studentNisn,
+    started_at: d.startedAt,
+    updated_at: d.updatedAt,
+    question_order: d.questionOrder || [],
+    option_orders: d.optionOrders || {},
+    current_index: d.currentIndex,
+    remaining_seconds: d.remainingSeconds,
+    violation_count: d.violationCount,
+    answers: d.answers || {},
+    flagged: d.flagged || {},
+  };
+}
+
 function mapAdminFromDb(row: Record<string, any>): AdminAccount {
   return {
     id: row.id,
@@ -849,7 +892,7 @@ export async function loadDb(options?: { forceFresh?: boolean }): Promise<Databa
 
   const fetchPromise = (async (): Promise<DatabaseSchema> => {
     try {
-      const [asmRes, qRes, subRes, logRes, stuRes, drvRes, admRes] = await Promise.all([
+      const [asmRes, qRes, subRes, logRes, stuRes, drvRes, admRes, draftRes] = await Promise.all([
         sb
           .from('assessments')
           .select(ASSESSMENT_COLUMNS)
@@ -875,6 +918,12 @@ export async function loadDb(options?: { forceFresh?: boolean }): Promise<Databa
           .order('created_at', { ascending: false })
           .limit(200),
         sb.from('admins').select(ADMIN_COLUMNS),
+        sb
+          .from('exam_drafts')
+          .select(EXAM_DRAFT_COLUMNS)
+          .order('updated_at', { ascending: false })
+          .limit(500)
+          .then((r) => r, () => ({ data: null, error: { message: 'exam_drafts_unavailable' } })),
       ]);
 
       if (asmRes.error || qRes.error || subRes.error) {
@@ -913,6 +962,10 @@ export async function loadDb(options?: { forceFresh?: boolean }): Promise<Databa
         assessments: (asmRes.data || []).map(mapAssessmentFromDb),
         questions: (qRes.data || []).map(mapQuestionFromDb),
         submissions: (subRes.data || []).map(mapSubmissionFromDb),
+        examDrafts:
+          !draftRes.error && Array.isArray(draftRes.data)
+            ? draftRes.data.map(mapExamDraftFromDb)
+            : local.examDrafts,
         antiCheatLogs:
           !logRes.error && Array.isArray(logRes.data)
             ? logRes.data.map((r: any) => ({
@@ -1100,11 +1153,13 @@ export async function deleteAssessmentById(id: string): Promise<void> {
   const dbData = ensureLocalStore();
   dbData.assessments = dbData.assessments.filter((a) => a.id !== id);
   dbData.questions = dbData.questions.filter((q) => q.assessmentId !== id);
+  dbData.examDrafts = dbData.examDrafts.filter((d) => d.assessmentId !== id);
   saveLocalStore(dbData);
 
   if (cachedDb) {
     cachedDb.assessments = cachedDb.assessments.filter((a) => a.id !== id);
     cachedDb.questions = cachedDb.questions.filter((q) => q.assessmentId !== id);
+    cachedDb.examDrafts = cachedDb.examDrafts.filter((d) => d.assessmentId !== id);
   }
 
   const sb = getSupabase();
@@ -1271,6 +1326,99 @@ export async function deleteSubmissionById(id: string): Promise<{
     }
   }
   return { savedToSupabase, storageWarning };
+}
+
+export async function getExamDraft(
+  assessmentId: string,
+  studentNisn: string
+): Promise<ExamDraft | null> {
+  const draftId = `${assessmentId}__${studentNisn}`;
+  const sb = getSupabase();
+  if (sb) {
+    try {
+      const { data, error } = await sb
+        .from('exam_drafts')
+        .select(EXAM_DRAFT_COLUMNS)
+        .eq('id', draftId)
+        .maybeSingle();
+      if (!error && data) {
+        const mapped = mapExamDraftFromDb(data);
+        const local = ensureLocalStore();
+        const lIdx = local.examDrafts.findIndex((d) => d.id === mapped.id);
+        if (lIdx >= 0) local.examDrafts[lIdx] = mapped;
+        else local.examDrafts.unshift(mapped);
+        saveLocalStore(local);
+        if (cachedDb) {
+          const cIdx = cachedDb.examDrafts.findIndex((d) => d.id === mapped.id);
+          if (cIdx >= 0) cachedDb.examDrafts[cIdx] = mapped;
+          else cachedDb.examDrafts.unshift(mapped);
+        }
+        return mapped;
+      }
+    } catch {
+      // Fallback gracefully to local store if exam_drafts table is not migrated yet
+    }
+  }
+  const local = ensureLocalStore();
+  return (
+    local.examDrafts.find(
+      (d) =>
+        d.id === draftId || (d.assessmentId === assessmentId && d.studentNisn === studentNisn)
+    ) || null
+  );
+}
+
+export async function upsertExamDraft(draft: ExamDraft): Promise<ExamDraft> {
+  const dbData = ensureLocalStore();
+  const idx = dbData.examDrafts.findIndex((d) => d.id === draft.id);
+  if (idx >= 0) dbData.examDrafts[idx] = draft;
+  else dbData.examDrafts.unshift(draft);
+  saveLocalStore(dbData);
+
+  if (cachedDb) {
+    const cIdx = cachedDb.examDrafts.findIndex((d) => d.id === draft.id);
+    if (cIdx >= 0) cachedDb.examDrafts[cIdx] = draft;
+    else cachedDb.examDrafts.unshift(draft);
+  }
+
+  const sb = getSupabase();
+  if (sb) {
+    try {
+      const { error } = await sb.from('exam_drafts').upsert(mapExamDraftToDb(draft));
+      if (error) {
+        console.warn('Supabase upsertExamDraft warning:', error.message);
+      }
+    } catch {
+      // Ignore silently if exam_drafts table does not exist yet
+    }
+  }
+  return draft;
+}
+
+export async function deleteExamDraft(assessmentId: string, studentNisn: string): Promise<void> {
+  const draftId = `${assessmentId}__${studentNisn}`;
+  const dbData = ensureLocalStore();
+  dbData.examDrafts = dbData.examDrafts.filter(
+    (d) =>
+      d.id !== draftId && !(d.assessmentId === assessmentId && d.studentNisn === studentNisn)
+  );
+  saveLocalStore(dbData);
+
+  if (cachedDb) {
+    cachedDb.examDrafts = cachedDb.examDrafts.filter(
+      (d) =>
+        d.id !== draftId && !(d.assessmentId === assessmentId && d.studentNisn === studentNisn)
+    );
+  }
+
+  const sb = getSupabase();
+  if (sb) {
+    try {
+      await sb.from('exam_drafts').delete().eq('id', draftId);
+    } catch {
+      // Ignore silently if exam_drafts table does not exist yet
+    }
+  }
 }
 
 export async function markSubmissionsBackedUpBatch(ids: string[]): Promise<void> {

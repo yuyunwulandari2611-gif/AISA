@@ -387,8 +387,10 @@ export const StudentExamPreviewModal: React.FC<StudentExamPreviewModalProps> = (
                       <button
                         key={opt.id}
                         type="button"
+                        role="radio"
+                        aria-checked={selected}
                         onClick={() => handleSelectPg(currentQuestion.id, opt.id)}
-                        className={`w-full text-left p-3.5 rounded-lg border transition-colors flex items-start gap-3 cursor-pointer ${
+                        className={`group w-full text-left p-3.5 rounded-lg border transition-colors flex items-start gap-3.5 cursor-pointer ${
                           selected
                             ? 'border-emerald-700 bg-emerald-50/70 text-slate-900'
                             : isKey
@@ -397,22 +399,23 @@ export const StudentExamPreviewModal: React.FC<StudentExamPreviewModalProps> = (
                         }`}
                       >
                         <span
-                          className={`w-7 h-7 rounded-md text-xs font-bold font-mono flex items-center justify-center shrink-0 mt-0.5 ${
+                          aria-hidden="true"
+                          className={`w-5 h-5 mt-0.5 rounded-full border-2 flex items-center justify-center shrink-0 transition-colors ${
                             selected
-                              ? 'bg-emerald-700 text-white'
+                              ? 'border-emerald-700 bg-emerald-700'
                               : isKey
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : 'bg-slate-100 text-slate-700'
+                                ? 'border-emerald-600 bg-emerald-100'
+                                : 'border-slate-300 bg-white group-hover:border-emerald-600'
                           }`}
                         >
-                          {formatContextualNumber(opt.label, opt.text || '')}
+                          {selected && <span className="w-2 h-2 rounded-full bg-white" />}
                         </span>
-                        <div className="flex-1 min-w-0 space-y-2 pt-0.5">
+                        <div className="flex-1 min-w-0 space-y-2">
                           {opt.text && <BidiParagraphs text={opt.text} variant="option" />}
                           {opt.imageUrl && (
                             <img
                               src={opt.imageUrl}
-                              alt={`Pilihan ${opt.label}`}
+                              alt="Gambar pilihan jawaban"
                               referrerPolicy="no-referrer"
                               className="max-h-40 rounded-md border border-slate-200 bg-white p-1 object-contain"
                             />
@@ -431,7 +434,7 @@ export const StudentExamPreviewModal: React.FC<StudentExamPreviewModalProps> = (
 
               {/* Pilihan Ganda Kompleks MCMA (PGK) */}
               {currentQuestion.type === 'pgk' && (
-                <div className="space-y-2.5">
+                <div className="space-y-2.5" role="group" aria-label="Pilihan jawaban MCMA">
                   {currentQuestion.options.map((opt) => {
                     const selectedIds = currentAnswer?.selectedOptionIds || [];
                     const checked = selectedIds.includes(opt.id);
@@ -441,8 +444,10 @@ export const StudentExamPreviewModal: React.FC<StudentExamPreviewModalProps> = (
                       <button
                         key={opt.id}
                         type="button"
+                        role="checkbox"
+                        aria-checked={checked}
                         onClick={() => handleTogglePgk(currentQuestion.id, opt.id)}
-                        className={`w-full text-left p-3.5 rounded-lg border transition-colors flex items-start gap-3 cursor-pointer ${
+                        className={`group w-full text-left p-3.5 rounded-lg border transition-colors flex items-start gap-3.5 cursor-pointer ${
                           checked
                             ? 'border-emerald-700 bg-emerald-50/70 text-slate-900'
                             : isKey
@@ -451,27 +456,23 @@ export const StudentExamPreviewModal: React.FC<StudentExamPreviewModalProps> = (
                         }`}
                       >
                         <span
-                          className={`w-5 h-5 mt-0.5 rounded border flex items-center justify-center shrink-0 ${
+                          aria-hidden="true"
+                          className={`w-5 h-5 mt-0.5 rounded border-2 flex items-center justify-center shrink-0 transition-colors ${
                             checked
                               ? 'bg-emerald-700 border-emerald-700 text-white'
-                              : 'bg-white border-slate-300'
+                              : isKey
+                                ? 'bg-emerald-100 border-emerald-600'
+                                : 'bg-white border-slate-300 group-hover:border-emerald-600'
                           }`}
                         >
-                          {checked && <Check className="w-3.5 h-3.5" />}
+                          {checked && <Check className="w-3.5 h-3.5 stroke-[2.5]" />}
                         </span>
                         <div className="flex-1 min-w-0 space-y-2">
-                          <div className="flex items-start gap-2">
-                            <span className="font-mono text-xs font-bold text-slate-600 shrink-0 pt-1">
-                              {formatContextualNumber(opt.label, opt.text || '')}.
-                            </span>
-                            <div className="flex-1 min-w-0">
-                              {opt.text && <BidiParagraphs text={opt.text} variant="option" />}
-                            </div>
-                          </div>
+                          {opt.text && <BidiParagraphs text={opt.text} variant="option" />}
                           {opt.imageUrl && (
                             <img
                               src={opt.imageUrl}
-                              alt={`Pilihan ${opt.label}`}
+                              alt="Gambar pilihan jawaban"
                               referrerPolicy="no-referrer"
                               className="max-h-40 rounded-md border border-slate-200 bg-white p-1 object-contain"
                             />

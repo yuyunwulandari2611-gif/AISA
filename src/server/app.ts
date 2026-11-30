@@ -41,6 +41,7 @@ import {
 import {
   computeDomainBreakdown,
   computePredicate,
+  extractRawAnswerFromGradedItem,
   gradeQuestion,
   hasQuestionScoringChanged,
   regradeSubmissionRecord,
@@ -1955,6 +1956,116 @@ export function createApiApp(): express.Express {
         res.json({ submission: updated });
       } catch {
         res.status(500).json({ error: 'Gagal memperbarui nilai.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/submissions/:id/unlock',
+    requireRoles('admin', 'guru'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const authUser = req.authUser!;
+        const submissionId = String(req.params.id || '').trim();
+        if (!submissionId) {
+          return res.status(400).json({ error: 'ID sesi peserta tidak valid.' });
+        }
+
+        const existing = await getSubmissionById(submissionId);
+        if (!existing) {
+          return res.status(404).json({ error: 'Data pengerjaan siswa tidak ditemukan.' });
+        }
+
+        const db = await loadDb({ forceFresh: true });
+        const assessment = db.assessments.find((a) => a.id === existing.assessmentId);
+        if (!assessment) {
+          return res.status(404).json({ error: 'Jadwal asesmen tidak ditemukan.' });
+        }
+
+        if (authUser.role === 'guru' && assessment.assignedTeacherId !== authUser.id) {
+          return res.status(403).json({
+            error: 'Anda hanya dapat membuka kunci peserta pada jadwal asesmen yang ditugaskan kepada Anda.',
+          });
+        }
+
+        if (!existing.isLocked && !existing.autoSubmittedBySecurity) {
+          return res.status(400).json({
+            error: 'Sesi pengerjaan peserta ini tidak sedang terkunci.',
+          });
+        }
+
+        const assessmentQuestions = db.questions
+          .filter((q) => q.assessmentId === existing.assessmentId)
+          .sort((a, b) => a.orderNumber - b.orderNumber);
+        const qMap = new Map(assessmentQuestions.map((q) => [q.id, q]));
+
+        const restoredAnswers: Record<string, StudentAnswerPayload> = {};
+        for (const item of existing.gradedItems || []) {
+          const question = qMap.get(item.questionId);
+          const raw = question
+            ? extractRawAnswerFromGradedItem(item, question)
+            : item.rawAnswer;
+          if (!raw) continue;
+          const hasValue = Boolean(
+            raw.selectedOptionId ||
+              (raw.selectedOptionIds && raw.selectedOptionIds.length > 0) ||
+              (raw.categoryAnswers && Object.keys(raw.categoryAnswers).length > 0) ||
+              (raw.shortAnswerText && raw.shortAnswerText.trim().length > 0) ||
+              (raw.essayText && raw.essayText.trim().length > 0)
+          );
+          if (hasValue) {
+            restoredAnswers[item.questionId] = raw;
+          }
+        }
+
+        const maxDurationSec = Math.max(1, Number(assessment.durationMinutes) || 45) * 60;
+        const elapsedSec = Math.max(0, Number(existing.durationSeconds) || 0);
+        const minResumeSec = Math.min(maxDurationSec, 300);
+        const remainingSeconds = Math.min(
+          maxDurationSec,
+          Math.max(minResumeSec, maxDurationSec - elapsedSec)
+        );
+
+        const existingDraft = await getExamDraft(existing.assessmentId, existing.studentNisn);
+        const firstUnansweredIndex = assessment.shuffleQuestions
+          ? 0
+          : Math.max(
+              0,
+              assessmentQuestions.findIndex((q) => !restoredAnswers[q.id])
+            );
+
+        const restoredDraft: ExamDraft = {
+          id: `${existing.assessmentId}__${existing.studentNisn}`,
+          assessmentId: existing.assessmentId,
+          studentId: existing.studentId,
+          studentNisn: existing.studentNisn,
+          startedAt: existing.startedAt || new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          questionOrder: existingDraft?.questionOrder || [],
+          optionOrders: existingDraft?.optionOrders,
+          currentIndex: firstUnansweredIndex,
+          remainingSeconds,
+          violationCount: 0,
+          answers: restoredAnswers,
+          flagged: {},
+        };
+
+        await upsertExamDraft(restoredDraft);
+        const deleteResult = await deleteSubmissionById(existing.id);
+
+        res.json({
+          ok: true,
+          unlockedSubmissionId: existing.id,
+          studentName: existing.studentName,
+          studentNisn: existing.studentNisn,
+          assessmentTitle: existing.assessmentTitle,
+          restoredAnsweredCount: Object.keys(restoredAnswers).length,
+          remainingSeconds: restoredDraft.remainingSeconds,
+          ...deleteResult,
+        });
+      } catch (err) {
+        console.error('Unlock submission error:', err);
+        res.status(500).json({ error: 'Gagal membuka kunci sesi ujian peserta.' });
       }
     }
   );

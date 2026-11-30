@@ -104,6 +104,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [backupFeedback, setBackupFeedback] = useState<string | null>(null);
   const [confirmResetSub, setConfirmResetSub] = useState<SubmissionRecord | null>(null);
   const [resettingSubId, setResettingSubId] = useState<string | null>(null);
+  const [confirmUnlockSub, setConfirmUnlockSub] = useState<SubmissionRecord | null>(null);
+  const [unlockingSubId, setUnlockingSubId] = useState<string | null>(null);
   const [regradingScores, setRegradingScores] = useState(false);
   const [gradebookFeedback, setGradebookFeedback] = useState<{
     type: 'success' | 'warning' | 'error';
@@ -410,6 +412,57 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setResettingSubId(null);
     }
   };
+
+  const handleConfirmUnlockSubmission = async () => {
+    if (!confirmUnlockSub) return;
+    const target = confirmUnlockSub;
+    setUnlockingSubId(target.id);
+    setGradebookFeedback(null);
+    try {
+      const res = await authFetch(`/api/submissions/${encodeURIComponent(target.id)}/unlock`, {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setGradebookFeedback({
+          type: 'error',
+          text: data.error || 'Gagal membuka kunci sesi ujian peserta.',
+        });
+        setConfirmUnlockSub(null);
+        return;
+      }
+
+      setSubmissions((prev) => prev.filter((s) => s.id !== target.id));
+      if (selectedSubmission?.id === target.id) {
+        setSelectedSubmission(null);
+      }
+      setConfirmUnlockSub(null);
+      await refreshAssessments();
+
+      const answeredNote =
+        typeof data.restoredAnsweredCount === 'number'
+          ? ` (${data.restoredAnsweredCount} jawaban tersimpan dipulihkan)`
+          : '';
+      if (data.storageWarning) {
+        setGradebookFeedback({ type: 'warning', text: data.storageWarning });
+      } else {
+        setGradebookFeedback({
+          type: 'success',
+          text: `Kunci ujian "${target.assessmentTitle}" untuk ${target.studentName} (NISN ${target.studentNisn}) berhasil dibuka${answeredNote}. Peserta dapat langsung menekan "Lanjutkan Asesmen" tanpa mengulang dari awal.`,
+        });
+      }
+    } catch {
+      setGradebookFeedback({
+        type: 'error',
+        text: 'Terjadi gangguan jaringan saat membuka kunci ujian peserta.',
+      });
+      setConfirmUnlockSub(null);
+    } finally {
+      setUnlockingSubId(null);
+    }
+  };
+
+  const lockedSubmissions = submissions.filter((s) => s.isLocked || s.autoSubmittedBySecurity);
 
   const filteredSubmissions = submissions.filter((s) => {
     const matchesAsm =
@@ -979,9 +1032,70 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <p className="text-3xl font-bold text-amber-700 font-mono tabular-nums mt-2">
                     {logs.length}
                   </p>
-                  <p className="text-xs text-slate-500 mt-1">Tercatat real-time oleh pengawas</p>
+                  <p className="text-xs text-slate-500 mt-1">
+                    {lockedSubmissions.length > 0
+                      ? `${lockedSubmissions.length} peserta terkunci menunggu pembukaan`
+                      : 'Tercatat real-time oleh pengawas'}
+                  </p>
                 </div>
               </div>
+
+              {lockedSubmissions.length > 0 && (
+                <div className="bg-red-50/70 border border-red-200 rounded-xl p-5 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-red-900">
+                        Sesi Peserta Terkunci ({lockedSubmissions.length})
+                      </h3>
+                      <p className="text-xs text-red-800 mt-0.5">
+                        Jika peserta keluar browser karena error atau ketidaksengajaan, buka kunci
+                        agar siswa dapat melanjutkan pengerjaan tanpa kehilangan jawaban sebelumnya.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('anticheat')}
+                      className="text-xs font-semibold text-red-800 hover:underline self-start sm:self-center cursor-pointer"
+                    >
+                      Lihat Pengawas Anti-Kecurangan
+                    </button>
+                  </div>
+                  <div className="divide-y divide-red-200/70 bg-white border border-red-200 rounded-lg">
+                    {lockedSubmissions.slice(0, 5).map((sub) => (
+                      <div
+                        key={sub.id}
+                        className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div>
+                          <p className="text-xs font-semibold text-slate-900">
+                            {sub.studentName}{' '}
+                            <span className="font-mono font-normal text-slate-500">
+                              ({sub.studentNisn} · {sub.className})
+                            </span>
+                          </p>
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            {sub.assessmentTitle} ·{' '}
+                            <span className="font-semibold text-red-700">
+                              {sub.violationCount}x pelanggaran
+                            </span>
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setGradebookFeedback(null);
+                            setConfirmUnlockSub(sub);
+                          }}
+                          className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 self-start sm:self-center shrink-0 cursor-pointer"
+                        >
+                          <Unlock className="w-3.5 h-3.5" />
+                          <span>Buka Kunci Soal</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="bg-white border border-slate-200 rounded-xl p-6">
                 <div className="flex items-center justify-between mb-4">
@@ -1225,6 +1339,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <td className="py-3 px-4 text-xs text-slate-700">{sub.predicate}</td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
                           <div className="inline-flex items-center justify-end gap-3">
+                            {(sub.isLocked || sub.autoSubmittedBySecurity) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setGradebookFeedback(null);
+                                  setConfirmUnlockSub(sub);
+                                }}
+                                className="text-xs font-semibold text-red-700 hover:underline inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                              >
+                                <Unlock className="w-3 h-3" />
+                                <span>Buka Kunci</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => openCalibrationDrawer(sub)}
@@ -1667,9 +1794,90 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   Log Keamanan &amp; Pengawas Anti-Kecurangan
                 </h2>
                 <p className="text-xs text-slate-600 mt-1">
-                  Catatan otomatis saat peserta ujian berpindah tab, keluar layar penuh, atau
-                  menekan pintasan terlarang.
+                  Pantau catatan pelanggaran serta buka kembali akses soal peserta yang terkunci
+                  akibat keluar browser secara tidak sengaja atau error perangkat.
                 </p>
+              </div>
+
+              {gradebookFeedback && (
+                <div
+                  role="alert"
+                  className={`p-3 rounded-lg border text-xs leading-relaxed ${
+                    gradebookFeedback.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : gradebookFeedback.type === 'warning'
+                        ? 'bg-amber-50 border-amber-200 text-amber-950'
+                        : 'bg-red-50 border-red-200 text-red-800'
+                  }`}
+                >
+                  {gradebookFeedback.text}
+                </div>
+              )}
+
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Daftar Sesi Ujian Terkunci ({lockedSubmissions.length})
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Membuka kunci akan memulihkan seluruh jawaban yang sudah dikerjakan siswa dan
+                      mereset hitungan pelanggaran agar dapat melanjutkan ujian.
+                    </p>
+                  </div>
+                </div>
+
+                {lockedSubmissions.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-3 border-t border-slate-100">
+                    Tidak ada sesi ujian peserta yang terkunci saat ini.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto border-t border-slate-100 pt-2">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-slate-200 text-xs font-semibold text-slate-600">
+                          <th className="py-2.5 px-3">Peserta &amp; Kelas</th>
+                          <th className="py-2.5 px-3">Asesmen</th>
+                          <th className="py-2.5 px-3">Waktu Terkunci</th>
+                          <th className="py-2.5 px-3 text-right">Pelanggaran</th>
+                          <th className="py-2.5 px-3 text-right">Aksi</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 text-xs">
+                        {lockedSubmissions.map((sub) => (
+                          <tr key={sub.id} className="hover:bg-slate-50/70">
+                            <td className="py-2.5 px-3">
+                              <p className="font-semibold text-slate-900">{sub.studentName}</p>
+                              <p className="text-[11px] font-mono text-slate-500">
+                                {sub.studentNisn} · {sub.className}
+                              </p>
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-700">{sub.assessmentTitle}</td>
+                            <td className="py-2.5 px-3 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                              {new Date(sub.submittedAt).toLocaleString('id-ID')}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-semibold text-red-700">
+                              {sub.violationCount}x
+                            </td>
+                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setGradebookFeedback(null);
+                                  setConfirmUnlockSub(sub);
+                                }}
+                                className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <Unlock className="w-3.5 h-3.5" />
+                                <span>Buka Kunci Soal</span>
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
 
               <div className="bg-white border border-slate-200 rounded-xl overflow-x-auto">
@@ -2526,18 +2734,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
 
-              {selectedSubmission.isLocked && (
+              {(selectedSubmission.isLocked || selectedSubmission.autoSubmittedBySecurity) && (
                 <div className="p-4 rounded-lg bg-red-50 border border-red-200 flex items-center justify-between gap-4">
-                  <p className="text-xs text-red-900">
-                    Sesi peserta ini dikunci otomatis oleh sistem anti-kecurangan.
+                  <p className="text-xs text-red-900 leading-relaxed">
+                    Sesi peserta ini terkunci otomatis oleh sistem anti-kecurangan. Jika keluar
+                    browser terjadi akibat error atau tidak sengaja, buka kunci agar siswa dapat
+                    melanjutkan soal dengan jawaban yang tersimpan.
                   </p>
                   <button
                     type="button"
-                    onClick={() => handleSaveCalibration(true)}
-                    className="px-3 py-1.5 bg-red-700 hover:bg-red-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                    onClick={() => {
+                      setGradebookFeedback(null);
+                      setConfirmUnlockSub(selectedSubmission);
+                    }}
+                    className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
                   >
                     <Unlock className="w-3.5 h-3.5" />
-                    <span>Buka Kunci Sesi</span>
+                    <span>Buka Kunci Soal</span>
                   </button>
                 </div>
               )}
@@ -2641,6 +2854,51 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       )}
 
       {/* Confirmation Modals (Zero window.confirm) */}
+      {confirmUnlockSub && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 shadow-xl">
+            <h3 className="text-base font-bold text-slate-900">
+              Buka Kunci Soal Peserta Terkunci?
+            </h3>
+            <p className="text-sm text-slate-600 mt-2 leading-relaxed">
+              Sesi ujian <strong>{confirmUnlockSub.studentName}</strong> (NISN{' '}
+              <span className="font-mono">{confirmUnlockSub.studentNisn}</span>) pada{' '}
+              <strong>{confirmUnlockSub.assessmentTitle}</strong> saat ini terkunci ({' '}
+              <strong className="text-red-700">{confirmUnlockSub.violationCount}x</strong>{' '}
+              pelanggaran).
+            </p>
+            <p className="text-xs text-slate-600 mt-2.5 p-3 rounded-lg bg-emerald-50 border border-emerald-200 leading-relaxed">
+              Seluruh jawaban yang sudah dikerjakan tetap tersimpan, hitungan pelanggaran direset
+              menjadi 0, dan siswa dapat langsung memilih <strong>Lanjutkan Asesmen</strong> dari
+              dasbornya.
+            </p>
+            <div className="flex justify-end gap-3 mt-6">
+              <button
+                type="button"
+                disabled={unlockingSubId === confirmUnlockSub.id}
+                onClick={() => setConfirmUnlockSub(null)}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 rounded-lg cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={unlockingSubId === confirmUnlockSub.id}
+                onClick={handleConfirmUnlockSubmission}
+                className="px-4 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Unlock className="w-3.5 h-3.5" />
+                <span>
+                  {unlockingSubId === confirmUnlockSub.id
+                    ? 'Membuka Kunci...'
+                    : 'Ya, Buka Kunci Soal'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {confirmResetSub && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
           <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 shadow-xl">

@@ -46,40 +46,60 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
   const [currentIndex, setCurrentIndex] = useState(0);
   const [answers, setAnswers] = useState<Record<string, StudentAnswerPayload>>({});
   const [flagged, setFlagged] = useState<Record<string, boolean>>({});
-  const [secondsLeft, setSecondsLeft] = useState(assessment.durationMinutes * 60);
+  const [secondsLeft, setSecondsLeft] = useState(
+    Math.max(1, Number(assessment.durationMinutes) || 45) * 60
+  );
   const [violationCount, setViolationCount] = useState(0);
   const [securityWarning, setSecurityWarning] = useState<string | null>(null);
   const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ url: string; caption?: string } | null>(null);
   const [imgErrorIds, setImgErrorIds] = useState<Record<string, boolean>>({});
 
   const submittedRef = useRef(false);
+  const submittingRef = useRef(false);
+  const answersRef = useRef<Record<string, StudentAnswerPayload>>({});
+  const showSubmitConfirmRef = useRef(false);
   const violationCountRef = useRef(0);
   const lastViolationTimeRef = useRef(0);
   const startMsRef = useRef(Date.now());
 
+  useEffect(() => {
+    answersRef.current = answers;
+  }, [answers]);
+
+  useEffect(() => {
+    showSubmitConfirmRef.current = showSubmitConfirm;
+  }, [showSubmitConfirm]);
+
   const currentQuestion = questions[currentIndex];
+
+  const openSubmitModal = useCallback(() => {
+    setSubmitError(null);
+    setSecurityWarning(null);
+    setShowSubmitConfirm(true);
+  }, []);
 
   const performSubmit = useCallback(
     async (autoLocked: boolean) => {
-      if (submittedRef.current) return;
+      if (submittedRef.current || submittingRef.current) return;
+      submittingRef.current = true;
       submittedRef.current = true;
       setSubmitting(true);
+      setSubmitError(null);
 
       const durationSeconds = Math.max(1, Math.round((Date.now() - startMsRef.current) / 1000));
+      const latestAnswers = answersRef.current;
       const payloadAnswers: StudentAnswerPayload[] = questions.map((q) => {
         return (
-          answers[q.id] || {
+          latestAnswers[q.id] || {
             questionId: q.id,
           }
         );
       });
 
       try {
-        if (document.fullscreenElement && document.exitFullscreen) {
-          await document.exitFullscreen().catch(() => {});
-        }
         const res = await authFetch('/api/exam/submit', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -92,20 +112,38 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
             answers: payloadAnswers,
           }),
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (res.ok && data.submission) {
+          if (document.fullscreenElement && document.exitFullscreen) {
+            await document.exitFullscreen().catch(() => {});
+          }
           onSubmitted(data.submission);
+          return;
         }
+        // Submission failed on server: unlock button so student can retry
+        submittedRef.current = false;
+        setSubmitError(
+          data?.error ||
+            `Gagal mengumpulkan jawaban (HTTP ${res.status}). Silakan klik tombol kirim lagi.`
+        );
+        setShowSubmitConfirm(true);
+      } catch {
+        submittedRef.current = false;
+        setSubmitError(
+          'Koneksi ke server terputus saat mengumpulkan jawaban. Periksa jaringan lalu coba klik lagi.'
+        );
+        setShowSubmitConfirm(true);
       } finally {
+        submittingRef.current = false;
         setSubmitting(false);
       }
     },
-    [answers, assessment.id, onSubmitted, questions, startedAt]
+    [assessment.id, onSubmitted, questions, startedAt]
   );
 
   const recordViolation = useCallback(
     async (eventType: AntiCheatLog['eventType'], detail: string) => {
-      if (submittedRef.current) return;
+      if (submittedRef.current || submittingRef.current) return;
       const now = Date.now();
       // Debounce rapid duplicate events (e.g. blur + visibilitychange firing together)
       if (now - lastViolationTimeRef.current < 1500) return;
@@ -134,13 +172,13 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
         setTimeout(() => {
           performSubmit(true);
         }, 1200);
-      } else {
+      } else if (!showSubmitConfirmRef.current) {
         setSecurityWarning(
           `${detail} (Pelanggaran ${nextCount} dari ${assessment.maxViolations}). Jangan meninggalkan layar ujian.`
         );
       }
     },
-    [assessment.id, assessment.maxViolations, assessment.title, performSubmit, user]
+    [assessment.id, assessment.maxViolations, assessment.title, performSubmit]
   );
 
   // Countdown timer
@@ -171,14 +209,16 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
     };
 
     const onFullscreenChange = () => {
-      if (!document.fullscreenElement && !submittedRef.current) {
+      if (!document.fullscreenElement && !submittedRef.current && !submittingRef.current) {
         recordViolation('FULLSCREEN_EXIT', 'Mode layar penuh (Fullscreen) dinonaktifkan oleh peserta.');
       }
     };
 
     const onContextMenu = (e: MouseEvent) => {
       e.preventDefault();
-      setSecurityWarning('Klik kanan dinonaktifkan selama asesmen berlangsung.');
+      if (!showSubmitConfirmRef.current) {
+        setSecurityWarning('Klik kanan dinonaktifkan selama asesmen berlangsung.');
+      }
     };
 
     const onCopyCutPaste = (e: ClipboardEvent) => {
@@ -188,7 +228,9 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
         (target?.tagName === 'INPUT' && (target as HTMLInputElement).type === 'text');
       if (!isTextInputField || e.type === 'paste') {
         e.preventDefault();
-        setSecurityWarning('Aksi salin/tempel (Copy/Paste) diblokir oleh sistem keamanan CBT.');
+        if (!showSubmitConfirmRef.current) {
+          setSecurityWarning('Aksi salin/tempel (Copy/Paste) diblokir oleh sistem keamanan CBT.');
+        }
       }
     };
 
@@ -331,7 +373,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
     <div className="min-h-screen bg-slate-50 flex flex-col exam-protected">
       {/* Top Exam Control Bar */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
-        <div className="max-w-[1440px] mx-auto px-6 h-16 flex items-center justify-between gap-6">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3 sm:gap-6">
           <div className="min-w-0">
             <p className="text-xs text-slate-500 truncate">
               {user.name} · NISN {user.identifier} · {user.className}
@@ -341,7 +383,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
             </h1>
           </div>
 
-          <div className="flex items-center gap-4 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-4 shrink-0">
             <div className="hidden md:flex items-center gap-2 text-xs font-medium text-slate-700">
               <ShieldCheck
                 className={`w-4 h-4 ${violationCount > 0 ? 'text-amber-600' : 'text-emerald-700'}`}
@@ -352,7 +394,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
             </div>
 
             <div
-              className={`px-3 py-1.5 rounded-lg border font-mono text-sm font-bold tabular-nums whitespace-nowrap ${timerColor}`}
+              className={`px-2.5 sm:px-3 py-1.5 rounded-lg border font-mono text-xs sm:text-sm font-bold tabular-nums whitespace-nowrap ${timerColor}`}
               aria-label="Sisa waktu ujian"
             >
               {formatTimer(secondsLeft)}
@@ -360,8 +402,8 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
 
             <button
               type="button"
-              onClick={() => setShowSubmitConfirm(true)}
-              className="px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
+              onClick={openSubmitModal}
+              className="px-3 sm:px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg transition-colors inline-flex items-center gap-1.5 sm:gap-2 whitespace-nowrap cursor-pointer"
             >
               <Send className="w-3.5 h-3.5" />
               <span>Kumpulkan Ujian</span>
@@ -765,10 +807,10 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
               ) : (
                 <button
                   type="button"
-                  onClick={() => setShowSubmitConfirm(true)}
+                  onClick={openSubmitModal}
                   className="px-3.5 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
                 >
-                  <span>Selesai</span>
+                  <span>Selesai &amp; Kumpulkan</span>
                   <Send className="w-3.5 h-3.5" />
                 </button>
               )}
@@ -776,8 +818,8 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
           </div>
 
           {/* Question Navigator Grid */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5">
-            <div className="flex items-center justify-between mb-3">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
               <p className="text-xs font-semibold text-slate-800">Navigasi Nomor Soal</p>
               <p className="text-xs text-slate-500 font-mono tabular-nums">
                 {answeredCount}/{questions.length} Terjawab
@@ -810,6 +852,14 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
                 );
               })}
             </div>
+            <button
+              type="button"
+              onClick={openSubmitModal}
+              className="w-full py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>Kumpulkan Ujian ({answeredCount}/{questions.length} Terjawab)</span>
+            </button>
           </div>
         </section>
       </main>
@@ -827,8 +877,8 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
               <h3 className="text-base font-bold">Peringatan Keamanan Anti-Kecurangan</h3>
             </div>
             <p className="text-sm text-slate-700 leading-relaxed mb-5">{securityWarning}</p>
-            {violationCount < assessment.maxViolations && (
-              <div className="flex justify-end gap-3">
+            <div className="flex justify-end gap-3">
+              {violationCount < assessment.maxViolations ? (
                 <button
                   type="button"
                   onClick={reenterFullscreen}
@@ -837,8 +887,18 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
                   <Maximize2 className="w-3.5 h-3.5" />
                   <span>Kembali ke Layar Penuh</span>
                 </button>
-              </div>
-            )}
+              ) : (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => performSubmit(true)}
+                  className="px-4 py-2.5 bg-red-700 hover:bg-red-800 disabled:opacity-60 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{submitting ? 'Mengumpulkan...' : 'Kumpulkan Ujian Sekarang'}</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -846,7 +906,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
       {/* Submit Confirmation Modal */}
       {showSubmitConfirm && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+          className="fixed inset-0 z-[60] bg-slate-950/60 flex items-center justify-center p-4"
           role="dialog"
           aria-modal="true"
         >
@@ -872,11 +932,23 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
                 <span className="font-semibold text-slate-900">{violationCount}x</span>
               </div>
             </div>
+            {submitError && (
+              <div
+                role="alert"
+                className="mt-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 leading-relaxed"
+              >
+                {submitError}
+              </div>
+            )}
             <div className="flex justify-end gap-3 mt-6">
               <button
                 type="button"
-                onClick={() => setShowSubmitConfirm(false)}
-                className="px-4 py-2.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                disabled={submitting}
+                onClick={() => {
+                  setSubmitError(null);
+                  setShowSubmitConfirm(false);
+                }}
+                className="px-4 py-2.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 rounded-lg cursor-pointer"
               >
                 Periksa Kembali
               </button>
@@ -896,7 +968,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
       {/* Image Lightbox Modal */}
       {lightboxImage && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/85 flex items-center justify-center p-6"
+          className="fixed inset-0 z-[70] bg-slate-950/85 flex items-center justify-center p-6"
           onClick={() => setLightboxImage(null)}
         >
           <div

@@ -1349,15 +1349,25 @@ export function createApiApp(): express.Express {
         answers: StudentAnswerPayload[];
       };
 
-      const db = await loadDb();
-      const assessment = db.assessments.find((a) => a.id === assessmentId);
+      let db = await loadDb();
+      let assessment = db.assessments.find((a) => a.id === assessmentId);
+      if (!assessment) {
+        db = await loadDb({ forceFresh: true });
+        assessment = db.assessments.find((a) => a.id === assessmentId);
+      }
       if (!assessment) {
         return res.status(404).json({ error: 'Asesmen tidak ditemukan.' });
       }
 
-      const questions = db.questions
+      let questions = db.questions
         .filter((q) => q.assessmentId === assessmentId)
         .sort((a, b) => a.orderNumber - b.orderNumber);
+      if (questions.length === 0) {
+        db = await loadDb({ forceFresh: true });
+        questions = db.questions
+          .filter((q) => q.assessmentId === assessmentId)
+          .sort((a, b) => a.orderNumber - b.orderNumber);
+      }
 
       const answerMap = new Map<string, StudentAnswerPayload>();
       for (const ans of answers || []) {

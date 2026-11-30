@@ -1227,7 +1227,14 @@ export async function saveSubmission(submission: SubmissionRecord): Promise<Subm
 
   const sb = getSupabase();
   if (sb) {
-    await sb.from('submissions').upsert(mapSubmissionToDb(submission));
+    try {
+      const { error } = await sb.from('submissions').upsert(mapSubmissionToDb(submission));
+      if (error) {
+        console.warn('Supabase saveSubmission warning:', error.message);
+      }
+    } catch (err) {
+      console.warn('Supabase saveSubmission exception:', err);
+    }
   }
   return submission;
 }

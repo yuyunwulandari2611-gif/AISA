@@ -28,7 +28,7 @@ import { LandingSettingsPanel } from './LandingSettingsPanel.tsx';
 import { QuestionEditorModal } from './QuestionEditorModal.tsx';
 import { QuestionImportModal } from './QuestionImportModal.tsx';
 import { StudentExamPreviewModal } from './StudentExamPreviewModal.tsx';
-import { BidiParagraphs } from './BidiText.tsx';
+import { BidiParagraphs, hasMarkdownTable } from './BidiText.tsx';
 import { authFetch } from '../lib/authClient.ts';
 import type {
   AntiCheatLog,
@@ -1689,6 +1689,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         ? 'Isian Singkat'
                                         : 'Uraian'}{' '}
                                 · {q.domain} · {q.cognitiveLevel} · {q.maxPoints} poin
+                                {q.stimulusPassage && hasMarkdownTable(q.stimulusPassage)
+                                  ? ' · Tabel Stimulus'
+                                  : ''}
                                 {q.imageUrl ? ' · Lampiran Gambar' : ''}
                                 {q.options?.some((o) => Boolean(o.imageUrl)) ? ' · Opsi Bergambar' : ''}
                                 {q.videoUrl ? ' · Lampiran Video' : ''}

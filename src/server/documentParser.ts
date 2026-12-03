@@ -273,13 +273,106 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'");
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) && code > 0 && code < 0x10ffff ? String.fromCodePoint(code) : '';
+    });
 }
 
 function stripTags(html: string): string {
   return decodeHtmlEntities(html.replace(/<[^>]+>/g, ' '))
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function stripTagsPreservingNewlines(html: string): string {
+  const withBreaks = html
+    .replace(/<img[^>]+src="([^"]+)"[^>]*>/gi, ' $1 ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr)>/gi, '\n')
+    .replace(/<[^>]+>/g, '');
+  return decodeHtmlEntities(withBreaks)
+    .split('\n')
+    .map((l) => l.replace(/[ \t]+/g, ' ').trim())
+    .filter((l, idx, arr) => l.length > 0 || (idx > 0 && idx < arr.length - 1))
+    .join('\n')
+    .trim();
+}
+
+function matrixToMarkdownTable(matrix: string[][]): string {
+  const cleanRows = matrix
+    .map((row) => row.map((cell) => cell.replace(/\|/g, '\\|').replace(/\s+/g, ' ').trim()))
+    .filter((row) => row.some((c) => c.length > 0));
+  if (cleanRows.length === 0) return '';
+  const colCount = Math.max(...cleanRows.map((r) => r.length));
+  if (colCount < 1) return '';
+  const padded = cleanRows.map((r) =>
+    Array.from({ length: colCount }, (_, i) => r[i] || '')
+  );
+  const header = `| ${padded[0].join(' | ')} |`;
+  const separator = `| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`;
+  const body = padded.slice(1).map((r) => `| ${r.join(' | ')} |`);
+  return [header, separator, ...body].join('\n');
+}
+
+function htmlTableToMarkdown(tableHtml: string): string {
+  const rowMatches = [...tableHtml.matchAll(/<tr[\s\S]*?<\/tr>/gi)];
+  if (rowMatches.length === 0) return '';
+  const matrix = rowMatches.map((r) =>
+    [...r[0].matchAll(/<t[hd][\s\S]*?<\/t[hd]>/gi)].map((cell) =>
+      stripTags(cell[0].replace(/<img[^>]+src="([^"]+)"[^>]*>/gi, ' $1 '))
+    )
+  );
+  return matrixToMarkdownTable(matrix);
+}
+
+function convertTabBlocksToMarkdownTables(text: string): string {
+  const lines = text.split('\n');
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (lines[i].includes('\t')) {
+      const start = i;
+      const tabRows: string[][] = [];
+      while (i < lines.length && lines[i].includes('\t')) {
+        tabRows.push(lines[i].split('\t').map((c) => c.trim()));
+        i += 1;
+      }
+      const maxCols = Math.max(...tabRows.map((r) => r.length));
+      if (tabRows.length >= 2 && maxCols >= 2) {
+        out.push(matrixToMarkdownTable(tabRows));
+      } else {
+        for (let k = start; k < i; k++) {
+          out.push(lines[k].replace(/\t+/g, ' ').trim());
+        }
+      }
+      continue;
+    }
+    out.push(lines[i]);
+    i += 1;
+  }
+  return out.join('\n');
+}
+
+function normalizeStimulusPassage(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  let text = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (/<table[\s\S]*?<\/table>/i.test(text)) {
+    text = text.replace(/<table[\s\S]*?<\/table>/gi, (tbl) => {
+      const md = htmlTableToMarkdown(tbl);
+      return md ? `\n${md}\n` : '\n';
+    });
+    text = decodeHtmlEntities(
+      text
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/(p|div|li)>/gi, '\n')
+        .replace(/<[^>]+>/g, '')
+    );
+  }
+  text = convertTabBlocksToMarkdownTables(text);
+  const cleaned = text.replace(/\n{3,}/g, '\n\n').trim();
+  return cleaned || undefined;
 }
 
 function finalizeDraft(
@@ -388,7 +481,7 @@ function finalizeDraft(
     domain: partial.domain || 'Literasi Membaca',
     cognitiveLevel: partial.cognitiveLevel || 'L2 Penerapan',
     stimulusTitle: partial.stimulusTitle?.trim() || undefined,
-    stimulusPassage: partial.stimulusPassage?.trim() || undefined,
+    stimulusPassage: normalizeStimulusPassage(partial.stimulusPassage),
     imageUrl: partial.imageUrl?.trim() || undefined,
     imageCaption: partial.imageCaption?.trim() || undefined,
     videoUrl: partial.videoUrl?.trim() || undefined,
@@ -603,7 +696,8 @@ export function parseStructuredText(
     const inlineCategoryMarks: { optId: string; rawVal: string }[] = [];
 
     for (const rawLine of blockLines) {
-      const line = rawLine.trim();
+      const lineWithTabs = rawLine.replace(/^ +| +$/g, '');
+      const line = lineWithTabs.trim();
       if (!line) {
         if (activeMultilineField === 'stimulus' && partial.stimulusPassage) {
           partial.stimulusPassage += '\n';
@@ -618,10 +712,14 @@ export function parseStructuredText(
         continue;
       }
 
-      // Check metadata tag lines
-      const tagMatch = line.match(
-        /^(Tipe|Model|Jenis|Label\s*Kategori|Kategori|Domain|Materi|Level|Kognitif|Poin|Bobot|Skor|Judul\s*Stimulus|Stimulus|Wacana|Bacaan|Gambar|Keterangan\s*Gambar|Video|Keterangan\s*Video|Pertanyaan|Soal|Kunci(?:\s*Jawaban)?|Jawaban(?:\s*Benar)?|Kata\s*Kunci(?:\s*Esai)?|Rubrik|Jawaban\s*Ideal)\s*:\s*(.*)$/i
-      );
+      const isPipeTableLine = line.startsWith('|');
+
+      // Check metadata tag lines (skip pipe-table rows)
+      const tagMatch = !isPipeTableLine
+        ? line.match(
+            /^(Tipe|Model|Jenis|Label\s*Kategori|Kategori|Domain|Materi|Level|Kognitif|Poin|Bobot|Skor|Judul\s*Stimulus|Stimulus|Wacana|Bacaan|Gambar|Keterangan\s*Gambar|Video|Keterangan\s*Video|Pertanyaan|Soal|Kunci(?:\s*Jawaban)?|Jawaban(?:\s*Benar)?|Kata\s*Kunci(?:\s*Esai)?|Rubrik|Jawaban\s*Ideal)\s*:\s*(.*)$/i
+          )
+        : null;
 
       if (tagMatch) {
         const key = tagMatch[1].toLowerCase().replace(/\s+/g, '');
@@ -690,7 +788,7 @@ export function parseStructuredText(
       }
 
       // Check option / statement line: A. Text / A) Text / (A) Text
-      const optMatch = line.match(/^\(?([A-E])\)?[.)]\s+(.+)$/i);
+      const optMatch = !isPipeTableLine ? line.match(/^\(?([A-E])\)?[.)]\s+(.+)$/i) : null;
       if (optMatch) {
         activeMultilineField = null;
         const letter = optMatch[1].toUpperCase();
@@ -735,7 +833,9 @@ export function parseStructuredText(
       }
 
       // Check numbered header like "1. Teks pertanyaan..."
-      const numHeader = line.match(/^(?:SOAL\s+|NO\.?\s*)?(\d{1,3})[.):-]\s*(.*)$/i);
+      const numHeader = !isPipeTableLine
+        ? line.match(/^(?:SOAL\s+|NO\.?\s*)?(\d{1,3})[.):-]\s*(.*)$/i)
+        : null;
       if (numHeader && !partial.prompt && bodyLines.length === 0) {
         partial.orderNumber = Number(numHeader[1]);
         if (numHeader[2].trim()) {
@@ -745,18 +845,32 @@ export function parseStructuredText(
       }
 
       if (activeMultilineField === 'stimulus') {
-        partial.stimulusPassage = `${partial.stimulusPassage ? `${partial.stimulusPassage}\n` : ''}${line}`;
+        partial.stimulusPassage = `${partial.stimulusPassage ? `${partial.stimulusPassage}\n` : ''}${lineWithTabs}`;
       } else if (activeMultilineField === 'prompt') {
         partial.prompt = `${partial.prompt ? `${partial.prompt} ` : ''}${line}`;
       } else if (activeMultilineField === 'sample') {
         partial.essaySampleAnswer = `${partial.essaySampleAnswer ? `${partial.essaySampleAnswer} ` : ''}${line}`;
       } else {
-        bodyLines.push(line);
+        bodyLines.push(lineWithTabs);
       }
     }
 
     if (!partial.prompt && bodyLines.length > 0) {
-      partial.prompt = bodyLines.join(' ');
+      let lastTableLineIdx = -1;
+      for (let i = 0; i < bodyLines.length; i++) {
+        const t = bodyLines[i].trim();
+        if (t.startsWith('|') || bodyLines[i].includes('\t')) {
+          lastTableLineIdx = i;
+        }
+      }
+      if (lastTableLineIdx >= 0 && !partial.stimulusPassage) {
+        const stimulusPart = bodyLines.slice(0, lastTableLineIdx + 1).join('\n');
+        const promptPart = bodyLines.slice(lastTableLineIdx + 1).join(' ').trim();
+        partial.stimulusPassage = stimulusPart;
+        partial.prompt = promptPart || 'Perhatikan tabel stimulus di atas dengan saksama.';
+      } else {
+        partial.prompt = bodyLines.join(' ');
+      }
     } else if (partial.prompt && bodyLines.length > 0 && !partial.stimulusPassage) {
       // If both bodyLines and Pertanyaan: tag exist, treat preceding bodyLines as stimulus
       partial.stimulusPassage = bodyLines.join('\n');
@@ -795,20 +909,27 @@ function extractTablesFromHtml(html: string): {
   const tabularRows: Record<string, unknown>[] = [];
   const remainingHtml = html.replace(/<table[\s\S]*?<\/table>/gi, (tableHtml) => {
     const rowMatches = [...tableHtml.matchAll(/<tr[\s\S]*?<\/tr>/gi)];
-    if (rowMatches.length < 2) return tableHtml;
+    if (rowMatches.length === 0) return '\n';
 
     const matrix = rowMatches.map((r) =>
       [...r[0].matchAll(/<t[hd][\s\S]*?<\/t[hd]>/gi)].map((cell) =>
-        stripTags(cell[0].replace(/<img[^>]+src="([^"]+)"[^>]*>/gi, ' $1 '))
+        stripTagsPreservingNewlines(cell[0])
       )
     );
-    const headers = matrix[0].map((h) => h.trim());
+    const headers = (matrix[0] || []).map((h) => h.replace(/\s+/g, ' ').trim());
     const headerJoined = headers.join(' ').toLowerCase();
     const looksLikeQuestionTable =
+      rowMatches.length >= 2 &&
       (headerJoined.includes('pertanyaan') || headerJoined.includes('soal')) &&
-      (headerJoined.includes('kunci') || headerJoined.includes('tipe') || headerJoined.includes('opsi') || headerJoined.includes('a'));
+      (headerJoined.includes('kunci') ||
+        headerJoined.includes('tipe') ||
+        headerJoined.includes('opsi') ||
+        headerJoined.includes('a'));
 
-    if (!looksLikeQuestionTable) return tableHtml;
+    if (!looksLikeQuestionTable) {
+      const mdTable = htmlTableToMarkdown(tableHtml);
+      return mdTable ? `\n${mdTable}\n` : '\n';
+    }
 
     for (let i = 1; i < matrix.length; i++) {
       const cells = matrix[i];
@@ -1069,9 +1190,9 @@ const TEMPLATE_ROWS = [
     Poin: 20,
     'Judul Stimulus': 'Jadwal Piket Kebersihan Kelas 5',
     Stimulus:
-      'Jumlah siswa kelas 5 adalah 24 anak yang dibagi sama rata ke dalam 6 kelompok piket harian dari hari Senin hingga Sabtu.',
+      'Jumlah siswa kelas 5 adalah 24 anak yang dibagi sama rata ke dalam 6 kelompok piket harian dari hari Senin hingga Sabtu seperti pada tabel berikut:\n| Hari | Kelompok Piket | Jumlah Anggota |\n| --- | --- | --- |\n| Senin - Selasa | Kelompok 1 & 2 | 8 siswa (4 per kelompok) |\n| Rabu - Kamis | Kelompok 3 & 4 | 8 siswa (4 per kelompok) |\n| Jumat - Sabtu | Kelompok 5 & 6 | 8 siswa (4 per kelompok) |',
     Pertanyaan:
-      'Tentukan Benar atau Salah untuk masing-masing pernyataan mengenai kelompok piket berikut!',
+      'Tentukan Benar atau Salah untuk masing-masing pernyataan mengenai kelompok piket pada tabel di atas!',
     'Opsi A': 'Setiap kelompok piket beranggotakan 4 siswa.',
     'Opsi B': 'Dalam satu minggu terdapat 5 kelompok piket.',
     'Opsi C': 'Dua kelompok piket berjumlah total 8 siswa.',
@@ -1179,6 +1300,11 @@ export function buildExcelTemplateBuffer(): Buffer {
       Keterangan:
         'Untuk URAIAN: pisahkan konsep dengan koma, gunakan | untuk sinonim. Untuk ISIAN_SINGKAT: alternatif jawaban (pisah koma untuk variasi lain, | untuk sinonim).',
     },
+    {
+      Kolom: 'Stimulus',
+      Keterangan:
+        'Mendukung paragraf teks maupun tabel! Untuk menyisipkan tabel di sel Excel, tekan Alt+Enter antarbaris dan gunakan format pipa: | Kolom 1 | Kolom 2 | diikuti baris pemisah | --- | --- | lalu baris data | Isi 1 | Isi 2 |.',
+    },
     { Kolom: 'Domain', Keterangan: 'Literasi Membaca, Numerasi, Literasi Sains, atau PAI & Akhlak' },
     { Kolom: 'Level', Keterangan: 'L1 Pemahaman, L2 Penerapan, atau L3 Penalaran' },
     { Kolom: 'Gambar / Video', Keterangan: 'Opsional: isi URL gambar/MP4 dari Google Drive atau biarkan kosong.' },
@@ -1252,8 +1378,13 @@ Domain: Numerasi
 Level: L2 Penerapan
 Poin: 20
 Judul Stimulus: Jadwal Piket Kebersihan Kelas 5
-Stimulus: Jumlah siswa kelas 5 adalah 24 anak yang dibagi sama rata ke dalam 6 kelompok piket harian dari hari Senin hingga Sabtu.
-Pertanyaan: Tentukan Benar atau Salah untuk masing-masing pernyataan mengenai kelompok piket berikut!
+Stimulus: Jumlah siswa kelas 5 adalah 24 anak yang dibagi sama rata ke dalam 6 kelompok piket harian dari hari Senin hingga Sabtu seperti pada tabel berikut:
+| Hari | Kelompok Piket | Jumlah Anggota |
+| --- | --- | --- |
+| Senin - Selasa | Kelompok 1 & 2 | 8 siswa (4 per kelompok) |
+| Rabu - Kamis | Kelompok 3 & 4 | 8 siswa (4 per kelompok) |
+| Jumat - Sabtu | Kelompok 5 & 6 | 8 siswa (4 per kelompok) |
+Pertanyaan: Tentukan Benar atau Salah untuk masing-masing pernyataan mengenai kelompok piket pada tabel di atas!
 A. Setiap kelompok piket beranggotakan 4 siswa.
 B. Dalam satu minggu terdapat 5 kelompok piket.
 C. Dua kelompok piket berjumlah total 8 siswa.

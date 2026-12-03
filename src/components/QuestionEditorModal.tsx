@@ -4,6 +4,7 @@ import {
   ClipboardPaste,
   Cloud,
   Image as ImageIcon,
+  Table2,
   Trash2,
   Upload,
   Video,
@@ -19,10 +20,16 @@ import type {
 } from '../types/cbt.ts';
 import { authFetch } from '../lib/authClient.ts';
 import {
+  BidiParagraphs,
   formatContextualNumber,
   getBidiInputClass,
   getBidiInputDirection,
+  hasMarkdownTable,
 } from './BidiText.tsx';
+import {
+  convertClipboardToMarkdown,
+  StimulusTableBuilder,
+} from './StimulusTableBuilder.tsx';
 
 interface QuestionEditorModalProps {
   assessmentId: string;
@@ -89,6 +96,7 @@ export const QuestionEditorModal: React.FC<QuestionEditorModalProps> = ({
   const [stimulusPassage, setStimulusPassage] = useState(
     initialQuestion?.stimulusPassage || ''
   );
+  const [showStimulusTableBuilder, setShowStimulusTableBuilder] = useState(false);
   const [imageUrl, setImageUrl] = useState(initialQuestion?.imageUrl || '');
   const [imageCaption, setImageCaption] = useState(initialQuestion?.imageCaption || '');
   const [videoUrl, setVideoUrl] = useState(initialQuestion?.videoUrl || '');
@@ -678,38 +686,88 @@ export const QuestionEditorModal: React.FC<QuestionEditorModalProps> = ({
             />
           </div>
 
-          {/* Stimulus Passage (Collapsible / Secondary) */}
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-2 border-t border-slate-100">
-            <div className="md:col-span-4">
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Judul Stimulus / Wacana (Opsional)
-              </label>
-              <input
-                type="text"
-                dir={getBidiInputDirection(stimulusTitle)}
-                value={stimulusTitle}
-                onChange={(e) => setStimulusTitle(e.target.value)}
-                placeholder="Contoh: Ekosistem Sawah Soborejo"
-                className={`w-full px-3 py-2 text-sm border border-slate-300 rounded-lg ${getBidiInputClass(
-                  stimulusTitle
-                )}`}
-              />
+          {/* Stimulus Passage (Supports Paragraphs & Tables) */}
+          <div className="space-y-3 pt-2 border-t border-slate-100">
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+              <div className="md:col-span-4">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Judul Stimulus / Wacana (Opsional)
+                </label>
+                <input
+                  type="text"
+                  dir={getBidiInputDirection(stimulusTitle)}
+                  value={stimulusTitle}
+                  onChange={(e) => setStimulusTitle(e.target.value)}
+                  placeholder="Contoh: Ekosistem Sawah Soborejo"
+                  className={`w-full px-3 py-2 text-sm border border-slate-300 rounded-lg ${getBidiInputClass(
+                    stimulusTitle
+                  )}`}
+                />
+              </div>
+              <div className="md:col-span-8">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Teks Bacaan / Tabel Stimulus (Opsional)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowStimulusTableBuilder((prev) => !prev)}
+                    className="text-xs font-semibold text-emerald-700 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Table2 className="w-3.5 h-3.5" />
+                    <span>{showStimulusTableBuilder ? 'Tutup Pembuat Tabel' : '+ Sisipkan Tabel'}</span>
+                  </button>
+                </div>
+                <textarea
+                  rows={4}
+                  dir={getBidiInputDirection(stimulusPassage)}
+                  value={stimulusPassage}
+                  onChange={(e) => setStimulusPassage(e.target.value)}
+                  onPaste={(e) => {
+                    const htmlData = e.clipboardData?.getData('text/html') || '';
+                    const plainData = e.clipboardData?.getData('text/plain') || '';
+                    const converted = convertClipboardToMarkdown(htmlData, plainData);
+                    if (!converted.convertedTable) return;
+                    e.preventDefault();
+                    const el = e.currentTarget;
+                    const start = el.selectionStart ?? stimulusPassage.length;
+                    const end = el.selectionEnd ?? stimulusPassage.length;
+                    const before = stimulusPassage.slice(0, start);
+                    const after = stimulusPassage.slice(end);
+                    const prefix = before && !before.endsWith('\n') ? '\n' : '';
+                    const suffix = after && !after.startsWith('\n') ? '\n' : '';
+                    setStimulusPassage(`${before}${prefix}${converted.text}${suffix}${after}`);
+                  }}
+                  placeholder={`Tuliskan bacaan, konteks masalah, atau tabel:\n| Hari | Jumlah |\n| --- | --- |\n| Senin | 20 |\n(atau tempel langsung tabel dari Word/Excel)`}
+                  className={`w-full px-3 py-2 text-sm font-serif border border-slate-300 rounded-lg ${getBidiInputClass(
+                    stimulusPassage
+                  )}`}
+                />
+              </div>
             </div>
-            <div className="md:col-span-8">
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Teks Bacaan / Stimulus (Opsional)
-              </label>
-              <textarea
-                rows={2}
-                dir={getBidiInputDirection(stimulusPassage)}
-                value={stimulusPassage}
-                onChange={(e) => setStimulusPassage(e.target.value)}
-                placeholder="Tuliskan bacaan, data cerita, atau konteks masalah jika diperlukan..."
-                className={`w-full px-3 py-2 text-sm font-serif border border-slate-300 rounded-lg ${getBidiInputClass(
-                  stimulusPassage
-                )}`}
+
+            {showStimulusTableBuilder && (
+              <StimulusTableBuilder
+                onInsertTable={(mdTable) => {
+                  setStimulusPassage((prev) => {
+                    const trimmed = prev.trimEnd();
+                    return trimmed ? `${trimmed}\n\n${mdTable}` : mdTable;
+                  });
+                  setShowStimulusTableBuilder(false);
+                }}
+                onClose={() => setShowStimulusTableBuilder(false)}
               />
-            </div>
+            )}
+
+            {hasMarkdownTable(stimulusPassage) && (
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                <p className="text-[11px] font-semibold text-slate-600">
+                  Pratinjau Tampilan Tabel Stimulus di Layar Siswa
+                </p>
+                {stimulusTitle && <BidiParagraphs text={stimulusTitle} variant="compact" />}
+                <BidiParagraphs text={stimulusPassage} variant="passage" />
+              </div>
+            )}
           </div>
 
           {/* Answer Key Section (5 Question Types) */}

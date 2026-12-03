@@ -3,10 +3,12 @@ import {
   AlertTriangle,
   CheckSquare,
   Download,
+  Edit3,
   FileSpreadsheet,
   FileText,
   FileUp,
   Square,
+  Table2,
   Upload,
   X,
 } from 'lucide-react';
@@ -15,8 +17,15 @@ import { authFetch } from '../lib/authClient.ts';
 import {
   BidiParagraphs,
   formatContextualNumber,
+  getBidiInputClass,
+  getBidiInputDirection,
+  hasMarkdownTable,
   isPureArabicParagraph,
 } from './BidiText.tsx';
+import {
+  convertClipboardToMarkdown,
+  StimulusTableBuilder,
+} from './StimulusTableBuilder.tsx';
 
 interface ParsedQuestionDraft {
   tempId: string;
@@ -81,6 +90,55 @@ export const QuestionImportModal: React.FC<QuestionImportModalProps> = ({
   const [embeddedImagesCount, setEmbeddedImagesCount] = useState(0);
   const [uploadedAssets, setUploadedAssets] = useState<DriveAsset[]>([]);
   const [importMode, setImportMode] = useState<'append' | 'replace'>('append');
+  const [showPasteTableBuilder, setShowPasteTableBuilder] = useState(false);
+  const [pasteTableNotice, setPasteTableNotice] = useState<string | null>(null);
+  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [showDraftTableBuilderId, setShowDraftTableBuilderId] = useState<string | null>(null);
+
+  const updateDraftStimulus = (
+    tempId: string,
+    patch: { stimulusTitle?: string; stimulusPassage?: string }
+  ) => {
+    setDrafts((prev) =>
+      prev.map((d) =>
+        d.tempId === tempId
+          ? {
+              ...d,
+              ...(patch.stimulusTitle !== undefined
+                ? { stimulusTitle: patch.stimulusTitle }
+                : {}),
+              ...(patch.stimulusPassage !== undefined
+                ? { stimulusPassage: patch.stimulusPassage }
+                : {}),
+            }
+          : d
+      )
+    );
+  };
+
+  const insertSampleWithTable = () => {
+    const sample = `[SOAL 1]
+Tipe: PG
+Domain: Numerasi
+Level: L2 Penerapan
+Poin: 15
+Judul Stimulus: Data Panen Sayur Kebun Madrasah
+Stimulus: Siswa kelas 5 mencatat hasil panen kebun hidroponik madrasah selama tiga minggu pada tabel berikut:
+| Minggu | Jenis Sayur | Berat Panen (kg) |
+| --- | --- | --- |
+| Minggu 1 | Kangkung | 6 |
+| Minggu 2 | Bayam | 8 |
+| Minggu 3 | Sawi | 10 |
+Pertanyaan: Berapakah total berat panen sayur selama tiga minggu tersebut?
+A. 18 kg
+B. 22 kg
+C. 24 kg
+D. 26 kg
+Kunci: C`;
+    setRawText((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n---\n\n${sample}` : sample));
+    setPasteTableNotice(null);
+    setError(null);
+  };
 
   const applyParsedResponse = (data: {
     result?: {
@@ -259,11 +317,12 @@ export const QuestionImportModal: React.FC<QuestionImportModalProps> = ({
               <p className="text-xs font-bold text-slate-900">
                 Unduh Format Template Dokumen Resmi TUNTAS
               </p>
-              <p className="text-xs text-slate-600">
+              <p className="text-xs text-slate-600 leading-relaxed">
                 Mendukung seluruh 5 tipe soal (<strong>PG, PGK MCMA, PGK Kategori, Isian Singkat, Uraian</strong>)
-                dari <strong>.docx</strong> (termasuk gambar di Word),{' '}
+                dari <strong>.docx</strong> (termasuk gambar &amp; <strong>tabel stimulus</strong> di Word),{' '}
                 <strong>.xlsx / .xls / .csv</strong>, <strong>.txt / .md</strong>, dan{' '}
-                <strong>.json</strong>.
+                <strong>.json</strong>. Pada Excel/Teks, tabel stimulus ditulis memakai garis pipa{' '}
+                <code className="font-mono bg-slate-200/70 px-1 rounded">| Kolom 1 | Kolom 2 |</code>.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -360,14 +419,83 @@ export const QuestionImportModal: React.FC<QuestionImportModalProps> = ({
               />
             </label>
           ) : (
-            <div className="space-y-2.5">
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-slate-600">
+                  Tempel naskah soal atau salin langsung tabel dari Word/Docs/Excel (otomatis
+                  dikonversi menjadi tabel stimulus).
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={insertSampleWithTable}
+                    className="px-2.5 py-1 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                  >
+                    Muat Contoh Soal + Tabel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowPasteTableBuilder((prev) => !prev)}
+                    className="px-2.5 py-1 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-md inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Table2 className="w-3.5 h-3.5" />
+                    <span>
+                      {showPasteTableBuilder ? 'Tutup Pembuat Tabel' : '+ Sisipkan Tabel Stimulus'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {showPasteTableBuilder && (
+                <StimulusTableBuilder
+                  insertButtonLabel="Sisipkan Tabel ke Naskah Teks"
+                  onInsertTable={(mdTable) => {
+                    setRawText((prev) => {
+                      const trimmed = prev.trimEnd();
+                      return trimmed ? `${trimmed}\n${mdTable}` : `Stimulus:\n${mdTable}`;
+                    });
+                    setShowPasteTableBuilder(false);
+                    setPasteTableNotice('Tabel berhasil disisipkan ke dalam teks naskah soal.');
+                  }}
+                  onClose={() => setShowPasteTableBuilder(false)}
+                />
+              )}
+
               <textarea
-                rows={7}
+                rows={8}
                 value={rawText}
-                onChange={(e) => setRawText(e.target.value)}
-                placeholder={`Contoh format teks:\n[SOAL 1]\nTipe: PG\nDomain: Literasi Membaca\nPertanyaan: Apa hikmah utama dari kisah kejujuran tersebut?\nA. Mendapat pujian sementara\nB. Dipercaya oleh guru dan teman\nC. Menghindari tugas piket\nD. Tidak perlu belajar lagi\nKunci: B`}
+                onChange={(e) => {
+                  setRawText(e.target.value);
+                  if (pasteTableNotice) setPasteTableNotice(null);
+                }}
+                onPaste={(e) => {
+                  const htmlData = e.clipboardData?.getData('text/html') || '';
+                  const plainData = e.clipboardData?.getData('text/plain') || '';
+                  const converted = convertClipboardToMarkdown(htmlData, plainData);
+                  if (!converted.convertedTable) return;
+                  e.preventDefault();
+                  const el = e.currentTarget;
+                  const start = el.selectionStart ?? rawText.length;
+                  const end = el.selectionEnd ?? rawText.length;
+                  const before = rawText.slice(0, start);
+                  const after = rawText.slice(end);
+                  const prefix = before && !before.endsWith('\n') ? '\n' : '';
+                  const suffix = after && !after.startsWith('\n') ? '\n' : '';
+                  setRawText(`${before}${prefix}${converted.text}${suffix}${after}`);
+                  setPasteTableNotice(
+                    'Tabel dari Word/Docs/Excel otomatis dikonversi ke format tabel stimulus (| Kolom |).'
+                  );
+                }}
+                placeholder={`Contoh format teks dengan tabel stimulus:\n[SOAL 1]\nTipe: PG\nDomain: Numerasi\nJudul Stimulus: Jadwal Kunjungan Perpustakaan\nStimulus: Perhatikan tabel kunjungan berikut:\n| Hari | Jumlah Siswa |\n| --- | --- |\n| Senin | 24 |\n| Selasa | 30 |\nPertanyaan: Berapa total pengunjung selama dua hari tersebut?\nA. 48 siswa\nB. 54 siswa\nC. 56 siswa\nD. 60 siswa\nKunci: B`}
                 className="w-full px-3.5 py-2.5 text-xs font-mono border border-slate-300 rounded-xl bg-white"
               />
+
+              {pasteTableNotice && (
+                <p className="text-[11px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5">
+                  {pasteTableNotice}
+                </p>
+              )}
+
               <div className="flex justify-end">
                 <button
                   type="button"
@@ -488,16 +616,132 @@ export const QuestionImportModal: React.FC<QuestionImportModalProps> = ({
                                         : 'Uraian'}
                               </span>{' '}
                               · {q.domain} · {q.cognitiveLevel} · {q.maxPoints} poin
+                              {q.stimulusPassage && hasMarkdownTable(q.stimulusPassage)
+                                ? ' · Tabel Stimulus'
+                                : ''}
                             </p>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingDraftId(editingDraftId === q.tempId ? null : q.tempId);
+                                if (editingDraftId === q.tempId) {
+                                  setShowDraftTableBuilderId(null);
+                                }
+                              }}
+                              className="text-[11px] font-semibold text-emerald-700 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                              <span>
+                                {editingDraftId === q.tempId
+                                  ? 'Selesai Edit Stimulus'
+                                  : q.stimulusPassage
+                                    ? 'Edit Stimulus / Tabel'
+                                    : '+ Tambah Stimulus / Tabel'}
+                              </span>
+                            </button>
                           </div>
 
-                          {q.stimulusPassage && (
-                            <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-100 space-y-1">
-                              {q.stimulusTitle && (
-                                <BidiParagraphs text={q.stimulusTitle} variant="compact" />
+                          {editingDraftId === q.tempId ? (
+                            <div className="p-3 rounded-lg border border-emerald-200 bg-emerald-50/40 space-y-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[11px] font-bold text-slate-800">
+                                  Sunting Judul &amp; Stimulus Tabel Soal No. {q.orderNumber}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setShowDraftTableBuilderId(
+                                      showDraftTableBuilderId === q.tempId ? null : q.tempId
+                                    )
+                                  }
+                                  className="text-[11px] font-semibold text-emerald-700 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Table2 className="w-3.5 h-3.5" />
+                                  <span>
+                                    {showDraftTableBuilderId === q.tempId
+                                      ? 'Tutup Pembuat Tabel'
+                                      : '+ Sisipkan Tabel'}
+                                  </span>
+                                </button>
+                              </div>
+                              <input
+                                type="text"
+                                dir={getBidiInputDirection(q.stimulusTitle || '')}
+                                value={q.stimulusTitle || ''}
+                                onChange={(e) =>
+                                  updateDraftStimulus(q.tempId, {
+                                    stimulusTitle: e.target.value,
+                                  })
+                                }
+                                placeholder="Judul stimulus (opsional)"
+                                className={`w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md ${getBidiInputClass(
+                                  q.stimulusTitle || ''
+                                )}`}
+                              />
+                              <textarea
+                                rows={4}
+                                dir={getBidiInputDirection(q.stimulusPassage || '')}
+                                value={q.stimulusPassage || ''}
+                                onChange={(e) =>
+                                  updateDraftStimulus(q.tempId, {
+                                    stimulusPassage: e.target.value,
+                                  })
+                                }
+                                onPaste={(e) => {
+                                  const htmlData = e.clipboardData?.getData('text/html') || '';
+                                  const plainData = e.clipboardData?.getData('text/plain') || '';
+                                  const converted = convertClipboardToMarkdown(htmlData, plainData);
+                                  if (!converted.convertedTable) return;
+                                  e.preventDefault();
+                                  const currentVal = q.stimulusPassage || '';
+                                  const el = e.currentTarget;
+                                  const start = el.selectionStart ?? currentVal.length;
+                                  const end = el.selectionEnd ?? currentVal.length;
+                                  const before = currentVal.slice(0, start);
+                                  const after = currentVal.slice(end);
+                                  const prefix = before && !before.endsWith('\n') ? '\n' : '';
+                                  const suffix = after && !after.startsWith('\n') ? '\n' : '';
+                                  updateDraftStimulus(q.tempId, {
+                                    stimulusPassage: `${before}${prefix}${converted.text}${suffix}${after}`,
+                                  });
+                                }}
+                                placeholder="Teks wacana atau tabel Markdown (| Kolom 1 | Kolom 2 |)..."
+                                className={`w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md ${getBidiInputClass(
+                                  q.stimulusPassage || ''
+                                )}`}
+                              />
+                              {showDraftTableBuilderId === q.tempId && (
+                                <StimulusTableBuilder
+                                  onInsertTable={(mdTable) => {
+                                    const current = (q.stimulusPassage || '').trimEnd();
+                                    updateDraftStimulus(q.tempId, {
+                                      stimulusPassage: current
+                                        ? `${current}\n\n${mdTable}`
+                                        : mdTable,
+                                    });
+                                    setShowDraftTableBuilderId(null);
+                                  }}
+                                  onClose={() => setShowDraftTableBuilderId(null)}
+                                />
                               )}
-                              <BidiParagraphs text={q.stimulusPassage} variant="caption" />
+                              {q.stimulusPassage && (
+                                <div className="bg-white p-2.5 rounded border border-slate-200 space-y-1">
+                                  <p className="text-[10px] font-semibold text-slate-500">
+                                    Pratinjau Stimulus:
+                                  </p>
+                                  <BidiParagraphs text={q.stimulusPassage} variant="caption" />
+                                </div>
+                              )}
                             </div>
+                          ) : (
+                            q.stimulusPassage && (
+                              <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-100 space-y-1">
+                                {q.stimulusTitle && (
+                                  <BidiParagraphs text={q.stimulusTitle} variant="compact" />
+                                )}
+                                <BidiParagraphs text={q.stimulusPassage} variant="caption" />
+                              </div>
+                            )
                           )}
 
                           {q.imageUrl && (

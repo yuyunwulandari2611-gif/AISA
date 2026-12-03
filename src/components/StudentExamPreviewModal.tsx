@@ -30,7 +30,7 @@ interface StudentExamPreviewModalProps {
   questions: Question[];
   initialQuestionIndex?: number;
   viewerName: string;
-  onEditQuestion?: (question: Question) => void;
+  onEditQuestion?: (question: Question, currentIndex: number) => void;
   onClose: () => void;
 }
 
@@ -201,7 +201,7 @@ export const StudentExamPreviewModal: React.FC<StudentExamPreviewModalProps> = (
           {onEditQuestion && (
             <button
               type="button"
-              onClick={() => onEditQuestion(currentQuestion)}
+              onClick={() => onEditQuestion(currentQuestion, currentIndex)}
               className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-white text-slate-900 hover:bg-slate-100 inline-flex items-center gap-1.5 cursor-pointer"
             >
               <Edit3 className="w-3.5 h-3.5" />

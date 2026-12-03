@@ -24,6 +24,7 @@ import {
   countAnsweredInMap,
   loadLocalExamDraft,
 } from '../lib/examDraftStorage.ts';
+import { loadUiViewState, patchUiViewState } from '../lib/viewStateStorage.ts';
 
 interface EnrichedAssessment extends Omit<Assessment, 'token'> {
   questionCount: number;
@@ -55,7 +56,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   onStartExam,
   onViewResult,
 }) => {
-  const [activeTab, setActiveTab] = useState<'assessments' | 'history'>('assessments');
+  const [activeTab, setActiveTab] = useState<'assessments' | 'history'>(() => {
+    const savedTab = loadUiViewState(user.id, user.role)?.studentTab;
+    return savedTab === 'history' ? 'history' : 'assessments';
+  });
   const [assessments, setAssessments] = useState<EnrichedAssessment[]>([]);
   const [submissions, setSubmissions] = useState<SubmissionRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -88,6 +92,10 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    patchUiViewState(user.id, user.role, { studentTab: activeTab });
+  }, [activeTab, user.id, user.role]);
 
   useEffect(() => {
     fetchData();

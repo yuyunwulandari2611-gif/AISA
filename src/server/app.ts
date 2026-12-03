@@ -104,9 +104,98 @@ function resolveSessionSigningKey(): string {
 
 const SESSION_SIGNING_KEY = resolveSessionSigningKey();
 const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const SESSION_COOKIE_NAME = 'tuntas_session';
 
 interface AuthedRequest extends Request {
   authUser?: SessionUser;
+}
+
+function parseCookies(cookieHeader?: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(rawVal);
+    } catch {
+      result[key] = rawVal;
+    }
+  }
+  return result;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return Boolean(req.secure || forwardedProto === 'https');
+}
+
+function setSessionCookie(req: Request, res: Response, token: string) {
+  const maxAgeSec = Math.floor(TOKEN_TTL_MS / 1000);
+  const encoded = encodeURIComponent(token);
+  const attrs = isHttpsRequest(req)
+    ? `HttpOnly; Path=/; Max-Age=${maxAgeSec}; SameSite=None; Secure; Partitioned`
+    : `HttpOnly; Path=/; Max-Age=${maxAgeSec}; SameSite=Lax`;
+  res.append('Set-Cookie', `${SESSION_COOKIE_NAME}=${encoded}; ${attrs}`);
+}
+
+function clearSessionCookie(req: Request, res: Response) {
+  const attrs = isHttpsRequest(req)
+    ? 'HttpOnly; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=None; Secure; Partitioned'
+    : 'HttpOnly; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax';
+  res.append('Set-Cookie', `${SESSION_COOKIE_NAME}=; ${attrs}`);
+}
+
+function verifyCookieMutationOrigin(req: Request): boolean {
+  if (req.headers['x-requested-with']) return true;
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (!expectedHost) return false;
+
+  const origin = String(req.headers.origin || '').trim();
+  if (origin) {
+    try {
+      return new URL(origin).host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+
+  const referer = String(req.headers.referer || '').trim();
+  if (referer) {
+    try {
+      return new URL(referer).host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+function extractRequestToken(req: Request): {
+  token: string;
+  source: 'bearer' | 'cookie' | null;
+} {
+  const authHeader = String(req.headers.authorization || '');
+  if (authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return { token: bearer, source: 'bearer' };
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME]?.trim();
+  if (cookieToken) {
+    return { token: cookieToken, source: 'cookie' };
+  }
+  return { token: '', source: null };
 }
 
 function signSessionToken(user: SessionUser): string {
@@ -145,11 +234,49 @@ function verifySessionToken(token: string): SessionUser | null {
   }
 }
 
+async function resolveLiveSessionUser(session: SessionUser): Promise<SessionUser | null> {
+  if (session.id === 'adm-env' && session.role === 'admin') {
+    const envAdminPasscode = (process.env.ADMIN_PASSCODE || '').trim();
+    return envAdminPasscode ? session : null;
+  }
+
+  const db = await loadDb();
+  if (session.role === 'student') {
+    const student = db.students.find((s) => s.id === session.id);
+    if (!student) return null;
+    return {
+      id: student.id,
+      role: 'student',
+      identifier: student.nisn,
+      name: student.name,
+      className: student.className,
+    };
+  }
+
+  if (session.role === 'admin' || session.role === 'guru') {
+    const staff = db.admins.find((a) => a.id === session.id);
+    if (!staff) return null;
+    return {
+      id: staff.id,
+      role: staff.role,
+      identifier: staff.username,
+      name: staff.name,
+      title: staff.title,
+      subjectArea: staff.subjectArea,
+    };
+  }
+
+  return null;
+}
+
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
-  const authHeader = String(req.headers.authorization || '');
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const { token, source } = extractRequestToken(req);
   if (!token) {
     return res.status(401).json({ error: 'Sesi login diperlukan. Silakan masuk kembali.' });
+  }
+  const isMutating = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
+  if (source === 'cookie' && isMutating && !verifyCookieMutationOrigin(req)) {
+    return res.status(403).json({ error: 'Permintaan lintas-sumber ditolak untuk keamanan sesi.' });
   }
   const user = verifySessionToken(token);
   if (!user) {
@@ -541,6 +668,7 @@ async function prepareSessionQuestionsAndDraft(params: {
 export function createApiApp(): express.Express {
   ensureUploadsDir();
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '60mb' }));
 
   // Lightweight gzip compression for JSON API payloads >= 1 KB
@@ -932,11 +1060,47 @@ export function createApiApp(): express.Express {
         subjectArea: created.subjectArea,
       };
       const token = signSessionToken(session);
+      setSessionCookie(req, res, token);
       return res.json({ user: session, token });
     } catch (err) {
       console.error('Bootstrap admin error:', err);
       return res.status(500).json({ error: 'Gagal mengaktifkan akun Administrator pertama.' });
     }
+  });
+
+  // Restore active browser session from HttpOnly cookie (or Bearer token)
+  app.get('/api/auth/session', async (req, res) => {
+    try {
+      const { token, source } = extractRequestToken(req);
+      if (!token) {
+        return res.json({ authenticated: false, user: null });
+      }
+      const verified = verifySessionToken(token);
+      if (!verified) {
+        if (source === 'cookie') clearSessionCookie(req, res);
+        return res.json({ authenticated: false, user: null });
+      }
+      const liveUser = await resolveLiveSessionUser(verified);
+      if (!liveUser) {
+        if (source === 'cookie') clearSessionCookie(req, res);
+        return res.json({ authenticated: false, user: null });
+      }
+      const freshToken = signSessionToken(liveUser);
+      setSessionCookie(req, res, freshToken);
+      return res.json({ authenticated: true, user: liveUser, token: freshToken });
+    } catch (err) {
+      console.error('Restore session error:', err);
+      return res.json({ authenticated: false, user: null });
+    }
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const { source } = extractRequestToken(req);
+    if (source === 'cookie' && !verifyCookieMutationOrigin(req)) {
+      return res.status(403).json({ error: 'Permintaan lintas-sumber ditolak untuk keamanan sesi.' });
+    }
+    clearSessionCookie(req, res);
+    return res.json({ ok: true });
   });
 
   // Authentication for 3 roles: student, guru, admin (auto-detect + env passcode override)
@@ -957,6 +1121,12 @@ export function createApiApp(): express.Express {
       const envAdminPasscode = (process.env.ADMIN_PASSCODE || '').trim();
       const envAdminUsername = (process.env.ADMIN_USERNAME || 'admin').trim();
 
+      const respondWithSession = (session: SessionUser) => {
+        const token = signSessionToken(session);
+        setSessionCookie(req, res, token);
+        return res.json({ user: session, token });
+      };
+
       if (
         envAdminPasscode &&
         (!role || role === 'auto' || role === 'admin') &&
@@ -971,7 +1141,7 @@ export function createApiApp(): express.Express {
           title: 'Administrator Utama',
           subjectArea: 'Manajemen Madrasah',
         };
-        return res.json({ user: session, token: signSessionToken(session) });
+        return respondWithSession(session);
       }
 
       if (role === 'student') {
@@ -988,7 +1158,7 @@ export function createApiApp(): express.Express {
           name: student.name,
           className: student.className,
         };
-        return res.json({ user: session, token: signSessionToken(session) });
+        return respondWithSession(session);
       }
 
       const db = await loadDb();
@@ -1003,7 +1173,7 @@ export function createApiApp(): express.Express {
             name: student.name,
             className: student.className,
           };
-          return res.json({ user: session, token: signSessionToken(session) });
+          return respondWithSession(session);
         }
 
         const staff = db.admins.find(
@@ -1020,7 +1190,7 @@ export function createApiApp(): express.Express {
             title: staff.title,
             subjectArea: staff.subjectArea,
           };
-          return res.json({ user: session, token: signSessionToken(session) });
+          return respondWithSession(session);
         }
 
         return res.status(401).json({
@@ -1051,7 +1221,7 @@ export function createApiApp(): express.Express {
           title: staff.title,
           subjectArea: staff.subjectArea,
         };
-        return res.json({ user: session, token: signSessionToken(session) });
+        return respondWithSession(session);
       }
 
       return res.status(400).json({ error: 'Peran login tidak dikenali.' });

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   BookOpen,
@@ -30,6 +30,11 @@ import { QuestionImportModal } from './QuestionImportModal.tsx';
 import { StudentExamPreviewModal } from './StudentExamPreviewModal.tsx';
 import { BidiParagraphs, hasMarkdownTable } from './BidiText.tsx';
 import { authFetch } from '../lib/authClient.ts';
+import {
+  loadUiViewState,
+  patchUiViewState,
+  type PersistedStaffTab,
+} from '../lib/viewStateStorage.ts';
 import type {
   AntiCheatLog,
   Assessment,
@@ -80,7 +85,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 }) => {
   const isAdmin = user.role === 'admin';
   const isGuru = user.role === 'guru';
-  const [activeTab, setActiveTab] = useState<NavTab>('overview');
+  const [activeTab, setActiveTab] = useState<NavTab>(() => {
+    const savedTab = loadUiViewState(user.id, user.role)?.staffTab;
+    const allowedCommonTabs: PersistedStaffTab[] = [
+      'overview',
+      'gradebook',
+      'assessments',
+      'anticheat',
+      'drive',
+    ];
+    const allowedAdminTabs: PersistedStaffTab[] = [
+      ...allowedCommonTabs,
+      'users',
+      'appearance',
+      'integrations',
+    ];
+    const allowed = user.role === 'admin' ? allowedAdminTabs : allowedCommonTabs;
+    return savedTab && allowed.includes(savedTab) ? savedTab : 'overview';
+  });
 
   const [assessments, setAssessments] = useState<EnrichedAssessment[]>([]);
   const [submissions, setSubmissions] = useState<SubmissionRecord[]>([]);
@@ -122,7 +144,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     text: string;
   } | null>(null);
   const [questionSyncFeedback, setQuestionSyncFeedback] = useState<string | null>(null);
-  const [selectedAsmForQuestions, setSelectedAsmForQuestions] = useState<string | null>(null);
+  const [selectedAsmForQuestions, setSelectedAsmForQuestions] = useState<string | null>(() => {
+    return loadUiViewState(user.id, user.role)?.staffAssessmentId ?? null;
+  });
   const [asmQuestions, setAsmQuestions] = useState<Question[]>([]);
   const [questionEditorOpen, setQuestionEditorOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
@@ -133,6 +157,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     assessment: Assessment;
     questions: Question[];
     initialIndex: number;
+  } | null>(null);
+  const previewReturnRef = useRef<{
+    assessment: Assessment;
+    questions: Question[];
+    questionId: string;
+    index: number;
   } | null>(null);
   const [loadingPreviewAsmId, setLoadingPreviewAsmId] = useState<string | null>(null);
 
@@ -219,6 +249,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setSiteSettings(setJson.settings);
     }
   };
+
+  useEffect(() => {
+    patchUiViewState(user.id, user.role, {
+      staffTab: activeTab,
+      staffAssessmentId: selectedAsmForQuestions,
+    });
+  }, [activeTab, selectedAsmForQuestions, user.id, user.role]);
 
   useEffect(() => {
     loadAllData();
@@ -719,6 +756,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setQuestionSyncFeedback(
         `Perubahan soal & kunci tersimpan. Skor ${savedJson.regradedCount} peserta pada asesmen ini otomatis diperbarui sesuai kunci terbaru.`
       );
+    }
+
+    const returnCtx = previewReturnRef.current;
+    if (returnCtx && returnCtx.assessment.id === question.assessmentId) {
+      previewReturnRef.current = null;
+      const matchedIdx = nextQuestions.findIndex(
+        (item) => item.id === question.id || item.id === returnCtx.questionId
+      );
+      const targetIdx =
+        matchedIdx >= 0
+          ? matchedIdx
+          : Math.min(returnCtx.index, Math.max(0, nextQuestions.length - 1));
+      setPreviewData({
+        assessment: { ...returnCtx.assessment },
+        questions: nextQuestions,
+        initialIndex: targetIdx,
+      });
     }
   };
 
@@ -2642,7 +2696,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           uploaderName={user.name}
           onAssetUploaded={(asset) => setDriveAssets((prev) => [asset, ...prev])}
           onSave={handleSaveQuestion}
-          onClose={() => setQuestionEditorOpen(false)}
+          onClose={() => {
+            setQuestionEditorOpen(false);
+            const returnCtx = previewReturnRef.current;
+            if (returnCtx) {
+              previewReturnRef.current = null;
+              setPreviewData({
+                assessment: returnCtx.assessment,
+                questions: returnCtx.questions,
+                initialIndex: returnCtx.index,
+              });
+            }
+          }}
         />
       )}
 
@@ -2680,8 +2745,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           viewerName={user.name}
           onEditQuestion={
             isGuru && previewData.assessment.assignedTeacherId === user.id
-              ? (q) => {
+              ? (q, idx) => {
                   const targetAsmId = previewData.assessment.id;
+                  previewReturnRef.current = {
+                    assessment: previewData.assessment,
+                    questions: previewData.questions,
+                    questionId: q.id,
+                    index: idx,
+                  };
                   setPreviewData(null);
                   setSelectedAsmForQuestions(targetAsmId);
                   setEditingQuestion(q);
@@ -2689,7 +2760,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 }
               : undefined
           }
-          onClose={() => setPreviewData(null)}
+          onClose={() => {
+            previewReturnRef.current = null;
+            setPreviewData(null);
+          }}
         />
       )}
 

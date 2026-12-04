@@ -204,7 +204,7 @@ const SHARED_SECRET = 'GANTI_DENGAN_RAHASIA_CBT_AL_IHSAN';
 function extractFolderId(rawId) {
   const clean = (rawId || '').trim();
   if (!clean) return '';
-  const match = clean.match(/\/folders\/([a-zA-Z0-9_-]{10,120})/);
+  const match = clean.match(new RegExp('/folders/([a-zA-Z0-9_-]{10,120})'));
   return match ? match[1] : clean;
 }
 

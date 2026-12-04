@@ -201,13 +201,21 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
 const DRIVE_FOLDER_ID = 'GANTI_DENGAN_ID_FOLDER_GOOGLE_DRIVE_MADRASAH';
 const SHARED_SECRET = 'GANTI_DENGAN_RAHASIA_CBT_AL_IHSAN';
 
+function extractFolderId(rawId) {
+  const clean = (rawId || '').trim();
+  if (!clean) return '';
+  const match = clean.match(/\/folders\/([a-zA-Z0-9_-]{10,120})/);
+  return match ? match[1] : clean;
+}
+
 function getTargetFolder(overrideFolderId) {
-  const cleanOverride = (overrideFolderId || '').trim();
+  const cleanOverride = extractFolderId(overrideFolderId);
   if (cleanOverride && !cleanOverride.startsWith('GANTI_')) {
     return DriveApp.getFolderById(cleanOverride);
   }
-  if (DRIVE_FOLDER_ID && !DRIVE_FOLDER_ID.startsWith('GANTI_')) {
-    return DriveApp.getFolderById(DRIVE_FOLDER_ID);
+  const cleanDefault = extractFolderId(DRIVE_FOLDER_ID);
+  if (cleanDefault && !cleanDefault.startsWith('GANTI_')) {
+    return DriveApp.getFolderById(cleanDefault);
   }
   const folders = DriveApp.getFoldersByName('CBT_MI_MAARIF_AL_IHSAN_SOBOREJO');
   return folders.hasNext() ? folders.next() : DriveApp.createFolder('CBT_MI_MAARIF_AL_IHSAN_SOBOREJO');
@@ -296,6 +304,10 @@ function doPost(e) {
     }
 
     const folder = getTargetFolder(body.folderId);
+
+    if (body.action === 'ping') {
+      return jsonResponse({ ok: true, folderId: folder.getId() });
+    }
 
     if (body.action === 'uploadMedia') {
       const bytes = Utilities.base64Decode(body.base64Data);

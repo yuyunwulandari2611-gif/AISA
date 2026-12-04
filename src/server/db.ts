@@ -268,9 +268,24 @@ export interface ResolvedGasConfig {
   secretConfigured: boolean;
 }
 
+export function normalizeDriveFolderId(raw?: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const match = parsed.pathname.match(/\/folders\/([a-zA-Z0-9_-]{10,120})/);
+    if (match) return match[1];
+    const idParam = parsed.searchParams.get('id')?.trim();
+    if (idParam && /^[a-zA-Z0-9_-]{10,120}$/.test(idParam)) return idParam;
+  } catch {
+    // Already a raw folder ID
+  }
+  return trimmed;
+}
+
 export async function getGasConfig(options?: { forceFresh?: boolean }): Promise<ResolvedGasConfig> {
   const envUrl = (process.env.GAS_DRIVE_WEBAPP_URL || '').trim();
-  const envFolder = (process.env.GAS_DRIVE_FOLDER_ID || '').trim();
+  const envFolder = normalizeDriveFolderId(process.env.GAS_DRIVE_FOLDER_ID || '');
   const envSecret = (process.env.GAS_API_SECRET || '').trim();
 
   // Only serve cached config when it actually has a configured webappUrl.
@@ -304,7 +319,9 @@ export async function getGasConfig(options?: { forceFresh?: boolean }): Promise<
         if (!error && data) {
           stored = {
             webappUrl: String(data.gas_webapp_url || '').trim() || localStored.webappUrl,
-            folderId: String(data.gas_folder_id || '').trim() || localStored.folderId,
+            folderId:
+              normalizeDriveFolderId(String(data.gas_folder_id || '')) ||
+              normalizeDriveFolderId(localStored.folderId),
             secret: String(data.gas_api_secret || '').trim() || localStored.secret,
           };
         }
@@ -323,11 +340,11 @@ export async function getGasConfig(options?: { forceFresh?: boolean }): Promise<
   }
 
   const hasPanelUrl = Boolean(stored?.webappUrl);
-  const hasPanelFolder = Boolean(stored?.folderId);
+  const hasPanelFolder = Boolean(normalizeDriveFolderId(stored?.folderId));
   const hasPanelSecret = Boolean(stored?.secret);
 
   const webappUrl = stored?.webappUrl || envUrl;
-  const folderId = stored?.folderId || envFolder;
+  const folderId = normalizeDriveFolderId(stored?.folderId) || envFolder;
   const secret = stored?.secret || envSecret;
 
   const source: ResolvedGasConfig['source'] =
@@ -364,7 +381,9 @@ export async function saveGasConfig(params: {
     const nextUrl =
       params.webappUrl !== undefined ? params.webappUrl.trim() : prevStored.webappUrl;
     const nextFolder =
-      params.folderId !== undefined ? params.folderId.trim() : prevStored.folderId;
+      params.folderId !== undefined
+        ? normalizeDriveFolderId(params.folderId)
+        : normalizeDriveFolderId(prevStored.folderId);
     let nextSecret = prevStored.secret || currentResolved.secret;
     if (params.clearSecret) {
       nextSecret = '';

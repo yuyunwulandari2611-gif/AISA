@@ -555,6 +555,119 @@ function formatGasFailureMessage(rawError?: string | null): string {
   return err;
 }
 
+interface GasFetchOutcome<T> {
+  ok: boolean;
+  status: number;
+  finalUrl: string;
+  json: T | null;
+  nonJsonError?: string;
+}
+
+function describeGasNonJsonResponse(
+  status: number,
+  finalUrl: string,
+  rawText: string,
+  redirectedToGoogleLogin: boolean
+): string {
+  const cleanUrlLower = (finalUrl || '').toLowerCase();
+  if (
+    redirectedToGoogleLogin ||
+    cleanUrlLower.includes('accounts.google.com') ||
+    /ServiceLogin|Sign in - Google Accounts|accounts\.google\.com/i.test(rawText)
+  ) {
+    return 'WebApp GAS dialihkan ke layar login Google (accounts.google.com). Di script.google.com -> Deploy -> Manage deployments -> Edit, pastikan Execute as: Me dan Who has access: Anyone (bukan Only myself / Anyone with Google account).';
+  }
+  if (/Authorization is required to perform that action/i.test(rawText)) {
+    return 'Skrip GAS belum diberi izin akses Google Drive oleh pemilik akun. Buka script.google.com -> jalankan fungsi (Run) atau Deploy ulang -> klik Review permissions & Allow.';
+  }
+  const missingFnMatch = rawText.match(/Script function not found:\s*(doPost|doGet)/i);
+  if (missingFnMatch) {
+    return `Fungsi ${missingFnMatch[1]} belum aktif pada versi deployment GAS saat ini. Tempel ulang seluruh Code.gs lalu klik Deploy -> Manage deployments -> Edit -> pilih New version.`;
+  }
+  if (/Sorry, unable to open the file at this time|Page Not Found/i.test(rawText)) {
+    return 'URL WebApp GAS tidak ditemukan atau tidak aktif di Google. Salin ulang URL /exec terbaru dari Deploy -> Manage deployments.';
+  }
+
+  const titleMatch = rawText.match(/<title[^>]*>([^<]{1,120})<\/title>/i);
+  const stripped = rawText
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const detail = (titleMatch?.[1]?.trim() || stripped).slice(0, 180);
+  if (detail) {
+    return `Respons GAS bukan JSON (HTTP ${status}): ${detail}`;
+  }
+  return `Respons GAS bukan JSON (HTTP ${status}). Pastikan URL berakhiran /exec serta Deploy GAS diatur "Execute as: Me" dan "Who has access: Anyone".`;
+}
+
+async function fetchGasWithDiagnostics<T>(
+  targetUrl: string,
+  options?: { method?: 'GET' | 'POST'; body?: string }
+): Promise<GasFetchOutcome<T>> {
+  const initialMethod = options?.method || 'GET';
+  let currentUrl = targetUrl;
+  let currentMethod: 'GET' | 'POST' = initialMethod;
+  let currentBody = options?.body;
+
+  const execOnce = async (
+    url: string,
+    method: 'GET' | 'POST',
+    body?: string
+  ): Promise<globalThis.Response> =>
+    fetch(url, {
+      method,
+      headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
+      body: method === 'POST' ? body : undefined,
+      redirect: 'manual',
+    });
+
+  let res = await execOnce(currentUrl, currentMethod, currentBody);
+  for (let hop = 0; hop < 5 && res.status >= 300 && res.status < 400; hop++) {
+    const location = res.headers.get('location');
+    if (!location) break;
+    const nextUrl = new URL(location, currentUrl);
+    if (
+      nextUrl.hostname === 'accounts.google.com' ||
+      nextUrl.hostname.endsWith('.accounts.google.com')
+    ) {
+      return {
+        ok: false,
+        status: res.status,
+        finalUrl: nextUrl.toString(),
+        json: null,
+        nonJsonError: describeGasNonJsonResponse(res.status, nextUrl.toString(), '', true),
+      };
+    }
+    if (res.status !== 307 && res.status !== 308) {
+      currentMethod = 'GET';
+      currentBody = undefined;
+    }
+    currentUrl = nextUrl.toString();
+    res = await execOnce(currentUrl, currentMethod, currentBody);
+  }
+
+  const rawText = await res.text();
+  try {
+    const parsed = JSON.parse(rawText) as T;
+    return {
+      ok: res.ok,
+      status: res.status,
+      finalUrl: currentUrl,
+      json: parsed,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: res.status,
+      finalUrl: currentUrl,
+      json: null,
+      nonJsonError: describeGasNonJsonResponse(res.status, currentUrl, rawText, false),
+    };
+  }
+}
+
 async function uploadBufferToGasDrive(params: {
   fileName: string;
   mimeType: string;
@@ -610,56 +723,43 @@ async function uploadBufferToGasDrive(params: {
     };
   }
 
-  const attemptPost = async () =>
-    fetch(gasUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        action: 'uploadMedia',
-        secret: gasSecret,
-        folderId: gasCfg.folderId || undefined,
-        fileName: params.fileName,
-        mimeType: params.mimeType,
-        base64Data: params.base64Data,
-        uploadedBy: params.uploadedBy || 'Guru/Admin',
-      }),
-    });
+  const payloadBody = JSON.stringify({
+    action: 'uploadMedia',
+    secret: gasSecret,
+    folderId: gasCfg.folderId || undefined,
+    fileName: params.fileName,
+    mimeType: params.mimeType,
+    base64Data: params.base64Data,
+    uploadedBy: params.uploadedBy || 'Guru/Admin',
+  });
 
-  try {
-    let gasRes: globalThis.Response;
-    try {
-      gasRes = await attemptPost();
-      if (gasRes.status >= 500) {
-        await new Promise((r) => setTimeout(r, 500));
-        gasRes = await attemptPost();
-      }
-    } catch {
-      // Retry once on transient network / GAS cold-start error
-      await new Promise((r) => setTimeout(r, 500));
-      gasRes = await attemptPost();
-    }
-    if (!gasRes.ok) {
-      return {
-        gasConfigured: true,
-        gasSynced: false,
-        gasFile: null,
-        gasError: `Server GAS mengembalikan HTTP ${gasRes.status}. Pastikan WebApp di-deploy dengan "Execute as: Me" dan "Who has access: Anyone".`,
-      };
-    }
-    const json = await safeParseJson<{
+  const attemptPost = () =>
+    fetchGasWithDiagnostics<{
       ok?: boolean;
       file?: DriveAsset;
       error?: string;
-    }>(gasRes);
-    if (!json) {
+    }>(gasUrl, {
+      method: 'POST',
+      body: payloadBody,
+    });
+
+  try {
+    let outcome = await attemptPost();
+    if (!outcome.json && outcome.status >= 500) {
+      await new Promise((r) => setTimeout(r, 500));
+      outcome = await attemptPost();
+    }
+    if (!outcome.json) {
       return {
         gasConfigured: true,
         gasSynced: false,
         gasFile: null,
         gasError:
-          'Respons GAS bukan JSON (kemungkinan dialihkan ke layar login Google). Pastikan URL berakhiran /exec serta Deploy GAS diatur "Execute as: Me" dan "Who has access: Anyone".',
+          outcome.nonJsonError ||
+          `Server GAS mengembalikan HTTP ${outcome.status}. Pastikan WebApp di-deploy dengan "Execute as: Me" dan "Who has access: Anyone".`,
       };
     }
+    const json = outcome.json;
     if (json.ok && json.file) {
       const driveFileId =
         json.file.driveFileId || extractGoogleDriveFileId(json.file.url || '') || undefined;
@@ -1552,11 +1652,15 @@ export function createApiApp(): express.Express {
 
   const runGasCheck = async (override?: {
     webappUrl?: string;
+    folderId?: string;
     secret?: string;
   }): Promise<GasTestResult> => {
     const started = Date.now();
     const cfg = await getGasConfig({ forceFresh: true });
     const gasUrl = (override?.webappUrl !== undefined ? override.webappUrl : cfg.webappUrl).trim();
+    const gasFolderId = (
+      override?.folderId !== undefined ? override.folderId : cfg.folderId
+    ).trim();
     const gasSecret = (
       override?.secret !== undefined && override.secret.trim().length > 0
         ? override.secret
@@ -1569,7 +1673,7 @@ export function createApiApp(): express.Express {
         reachable: false,
         latencyMs: Date.now() - started,
         webappUrl: null,
-        folderId: cfg.folderId || null,
+        folderId: gasFolderId || null,
         fileCount: null,
         error: 'URL WebApp Google Apps Script belum diisi.',
       };
@@ -1583,7 +1687,7 @@ export function createApiApp(): express.Express {
           reachable: false,
           latencyMs: Date.now() - started,
           webappUrl: gasUrl,
-          folderId: cfg.folderId || null,
+          folderId: gasFolderId || null,
           fileCount: null,
           error: 'URL WebApp GAS wajib menggunakan protokol https://.',
         };
@@ -1594,58 +1698,100 @@ export function createApiApp(): express.Express {
           reachable: false,
           latencyMs: Date.now() - started,
           webappUrl: gasUrl,
-          folderId: cfg.folderId || null,
+          folderId: gasFolderId || null,
           fileCount: null,
           error:
             'URL GAS berakhiran /dev hanya aktif di browser pemilik dan akan gagal di akun/perangkat lain. Ganti dengan URL Deploy produksi berakhiran /exec.',
         };
       }
       url.searchParams.set('action', 'list');
-      if (cfg.folderId) url.searchParams.set('folderId', cfg.folderId);
+      if (gasFolderId) url.searchParams.set('folderId', gasFolderId);
       if (gasSecret) url.searchParams.set('secret', gasSecret);
-      const response = await fetch(url.toString());
-      const latencyMs = Date.now() - started;
-
-      if (!response.ok) {
-        return {
-          configured: true,
-          reachable: false,
-          latencyMs,
-          webappUrl: gasUrl,
-          folderId: cfg.folderId || null,
-          fileCount: null,
-          error: `HTTP ${response.status} dari server Google Apps Script.`,
-        };
-      }
-
-      const json = await safeParseJson<{
+      const getOutcome = await fetchGasWithDiagnostics<{
         ok?: boolean;
         folderId?: string;
         files?: DriveAsset[];
         error?: string;
-      }>(response);
+      }>(url.toString(), { method: 'GET' });
+      const latencyMs = Date.now() - started;
 
-      if (!json?.ok) {
+      if (!getOutcome.json) {
         return {
           configured: true,
           reachable: false,
           latencyMs,
           webappUrl: gasUrl,
-          folderId: cfg.folderId || null,
+          folderId: gasFolderId || null,
           fileCount: null,
           error:
-            json?.error === 'Unauthorized secret'
-              ? 'Unauthorized secret: GAS API Secret tidak cocok dengan SHARED_SECRET di Code.gs.'
-              : json?.error || 'Respons GAS bukan JSON yang valid. Pastikan WebApp di-deploy dengan akses "Anyone".',
+            getOutcome.nonJsonError ||
+            `HTTP ${getOutcome.status} dari server Google Apps Script.`,
+        };
+      }
+
+      const json = getOutcome.json;
+      if (!json.ok) {
+        return {
+          configured: true,
+          reachable: false,
+          latencyMs,
+          webappUrl: gasUrl,
+          folderId: gasFolderId || null,
+          fileCount: null,
+          error: formatGasFailureMessage(json.error),
+        };
+      }
+
+      // Also verify doPost (used for image uploads) without creating a file in Drive
+      const postOutcome = await fetchGasWithDiagnostics<{
+        ok?: boolean;
+        folderId?: string;
+        error?: string;
+      }>(gasUrl, {
+        method: 'POST',
+        body: JSON.stringify({
+          action: 'ping',
+          secret: gasSecret,
+          folderId: gasFolderId || undefined,
+        }),
+      });
+      if (!postOutcome.json) {
+        return {
+          configured: true,
+          reachable: false,
+          latencyMs: Date.now() - started,
+          webappUrl: gasUrl,
+          folderId: json.folderId || gasFolderId || null,
+          fileCount: Array.isArray(json.files) ? json.files.length : 0,
+          error: `Baca daftar Drive berhasil, namun endpoint unggah (doPost) gagal: ${
+            postOutcome.nonJsonError || `HTTP ${postOutcome.status}`
+          }`,
+        };
+      }
+      if (
+        !postOutcome.json.ok &&
+        postOutcome.json.error &&
+        postOutcome.json.error !== 'Unknown action'
+      ) {
+        return {
+          configured: true,
+          reachable: false,
+          latencyMs: Date.now() - started,
+          webappUrl: gasUrl,
+          folderId: json.folderId || gasFolderId || null,
+          fileCount: Array.isArray(json.files) ? json.files.length : 0,
+          error: `Baca daftar Drive berhasil, namun uji POST unggah ditolak: ${formatGasFailureMessage(
+            postOutcome.json.error
+          )}`,
         };
       }
 
       return {
         configured: true,
         reachable: true,
-        latencyMs,
+        latencyMs: Date.now() - started,
         webappUrl: gasUrl,
-        folderId: json.folderId || cfg.folderId || null,
+        folderId: json.folderId || postOutcome.json.folderId || gasFolderId || null,
         fileCount: Array.isArray(json.files) ? json.files.length : 0,
         error: null,
       };
@@ -1655,7 +1801,7 @@ export function createApiApp(): express.Express {
         reachable: false,
         latencyMs: Date.now() - started,
         webappUrl: gasUrl,
-        folderId: cfg.folderId || null,
+        folderId: gasFolderId || null,
         fileCount: null,
         error: err instanceof Error ? err.message : 'Gagal menghubungi WebApp Google Apps Script.',
       };
@@ -1664,9 +1810,14 @@ export function createApiApp(): express.Express {
 
   app.post('/api/integrations/test-gas', requireRoles('admin'), async (req, res) => {
     try {
-      const body = (req.body || {}) as { webappUrl?: string; secret?: string };
+      const body = (req.body || {}) as {
+        webappUrl?: string;
+        folderId?: string;
+        secret?: string;
+      };
       const result = await runGasCheck({
         webappUrl: typeof body.webappUrl === 'string' ? body.webappUrl : undefined,
+        folderId: typeof body.folderId === 'string' ? body.folderId : undefined,
         secret: typeof body.secret === 'string' ? body.secret : undefined,
       });
       const status = await getDetailedIntegrationStatus();

@@ -483,6 +483,7 @@ export const IntegrationConfigPanel: React.FC<IntegrationConfigPanelProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           webappUrl: gasUrlInput.trim(),
+          folderId: gasFolderInput.trim() || undefined,
           secret: gasSecretInput.trim() || undefined,
         }),
       });

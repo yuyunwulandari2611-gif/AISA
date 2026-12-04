@@ -673,45 +673,65 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
           )}
 
           {/* Image Attachment */}
-          {currentQuestion.imageUrl && (
-            <figure className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50">
-              {!imgErrorIds[currentQuestion.id] ? (
-                <div className="relative group">
-                  <img
-                    src={currentQuestion.imageUrl}
-                    alt={currentQuestion.imageCaption || 'Lampiran gambar stimulus soal'}
-                    referrerPolicy="no-referrer"
-                    onError={() =>
-                      setImgErrorIds((prev) => ({ ...prev, [currentQuestion.id]: true }))
-                    }
-                    className="w-full max-h-[360px] object-contain bg-white"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setLightboxImage({
-                        url: currentQuestion.imageUrl!,
-                        caption: currentQuestion.imageCaption,
-                      })
-                    }
-                    className="absolute bottom-3 right-3 px-3 py-1.5 bg-slate-900/85 hover:bg-slate-900 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <ZoomIn className="w-3.5 h-3.5" />
-                    <span>Perbesar Gambar</span>
-                  </button>
-                </div>
-              ) : (
-                <div className="p-8 text-center bg-slate-100 text-slate-600 text-xs">
-                  Lampiran gambar: {currentQuestion.imageCaption || 'Media stimulus soal'}
-                </div>
-              )}
-              {currentQuestion.imageCaption && (
-                <figcaption className="px-4 py-2.5 text-xs text-slate-600 border-t border-slate-200 bg-white">
-                  {currentQuestion.imageCaption}
-                </figcaption>
-              )}
-            </figure>
-          )}
+          {currentQuestion.imageUrl && (() => {
+            const imgKey = `${currentQuestion.id}:${currentQuestion.imageUrl}`;
+            return (
+              <figure className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50">
+                {!imgErrorIds[imgKey] ? (
+                  <div className="relative group">
+                    <img
+                      key={currentQuestion.imageUrl}
+                      src={currentQuestion.imageUrl}
+                      alt={currentQuestion.imageCaption || 'Lampiran gambar stimulus soal'}
+                      referrerPolicy="no-referrer"
+                      onError={() =>
+                        setImgErrorIds((prev) => ({ ...prev, [imgKey]: true }))
+                      }
+                      className="w-full max-h-[360px] object-contain bg-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLightboxImage({
+                          url: currentQuestion.imageUrl!,
+                          caption: currentQuestion.imageCaption,
+                        })
+                      }
+                      className="absolute bottom-3 right-3 px-3 py-1.5 bg-slate-900/85 hover:bg-slate-900 text-white text-xs font-medium rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <ZoomIn className="w-3.5 h-3.5" />
+                      <span>Perbesar Gambar</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="p-8 text-center bg-slate-100 text-slate-600 text-xs space-y-2.5">
+                    <p>
+                      Lampiran gambar belum termuat:{' '}
+                      {currentQuestion.imageCaption || 'Media stimulus soal'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setImgErrorIds((prev) => {
+                          const next = { ...prev };
+                          delete next[imgKey];
+                          return next;
+                        })
+                      }
+                      className="px-3 py-1.5 bg-white border border-slate-300 hover:border-emerald-600 text-slate-700 hover:text-emerald-700 rounded-lg text-xs font-semibold cursor-pointer"
+                    >
+                      Muat Ulang Gambar
+                    </button>
+                  </div>
+                )}
+                {currentQuestion.imageCaption && (
+                  <figcaption className="px-4 py-2.5 text-xs text-slate-600 border-t border-slate-200 bg-white">
+                    {currentQuestion.imageCaption}
+                  </figcaption>
+                )}
+              </figure>
+            );
+          })()}
         </section>
 
         {/* Right Zone: Pertanyaan, Jawaban & Navigasi Nomor (5 cols) */}

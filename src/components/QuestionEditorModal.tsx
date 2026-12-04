@@ -19,6 +19,7 @@ import type {
   QuestionType,
 } from '../types/cbt.ts';
 import { authFetch } from '../lib/authClient.ts';
+import { prepareUploadImagePayload } from '../lib/imageUploadHelper.ts';
 import {
   BidiParagraphs,
   formatContextualNumber,
@@ -143,26 +144,18 @@ export const QuestionEditorModal: React.FC<QuestionEditorModalProps> = ({
     setUploadStatusNote(null);
 
     try {
-      const base64Data = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-      });
-
-      const fallbackName =
-        file.name ||
-        `soal_gambar_${Date.now()}.${file.type?.includes('png') ? 'png' : 'jpg'}`;
-      const mimeType =
-        file.type || (target === 'video' ? 'video/mp4' : 'image/png');
+      const prepared = await prepareUploadImagePayload(
+        file,
+        target === 'video' ? 'video' : 'image'
+      );
 
       const res = await authFetch('/api/drive/upload', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          fileName: fallbackName,
-          mimeType,
-          base64Data,
+          fileName: prepared.fileName,
+          mimeType: prepared.mimeType,
+          base64Data: prepared.base64Data,
           uploadedBy: uploaderName,
         }),
       });
@@ -189,8 +182,8 @@ export const QuestionEditorModal: React.FC<QuestionEditorModalProps> = ({
 
       setUploadStatusNote(
         data.gasSynced
-          ? 'Gambar otomatis terunggah ke Google Drive (tanpa login) & siap ditampilkan.'
-          : 'Gambar tersimpan di Galeri Server Madrasah & siap sinkron otomatis ke Google Drive tanpa login.'
+          ? 'Gambar tersimpan di Google Drive & dapat diakses semua perangkat tanpa login Gmail.'
+          : 'Gambar tersimpan sementara di server. Hubungkan URL WebApp GAS di menu Supabase & GAS lalu sinkronkan ke Google Drive agar tampil di semua perangkat.'
       );
     } catch {
       setError('Gagal membaca atau mengunggah file media.');
@@ -647,6 +640,7 @@ export const QuestionEditorModal: React.FC<QuestionEditorModalProps> = ({
                       <img
                         src={asset.url}
                         alt={asset.name}
+                        referrerPolicy="no-referrer"
                         className="w-full h-16 object-cover rounded border border-slate-100"
                       />
                     )}
@@ -867,6 +861,7 @@ export const QuestionEditorModal: React.FC<QuestionEditorModalProps> = ({
                         <img
                           src={opt.imageUrl}
                           alt={`Gambar opsi ${opt.label}`}
+                          referrerPolicy="no-referrer"
                           className="h-14 w-20 object-contain rounded border border-slate-200 bg-white p-0.5"
                         />
                         <span className="text-[11px] font-mono text-slate-500 truncate flex-1">

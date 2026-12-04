@@ -333,16 +333,289 @@ function isSafeHttpOrRelativeUrl(url: string): boolean {
   }
 }
 
+function guessMimeTypeFromFilename(fileName: string): string {
+  const ext = path.extname(fileName).toLowerCase();
+  switch (ext) {
+    case '.png':
+      return 'image/png';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.webp':
+      return 'image/webp';
+    case '.gif':
+      return 'image/gif';
+    case '.mp4':
+      return 'video/mp4';
+    case '.webm':
+      return 'video/webm';
+    case '.csv':
+      return 'text/csv; charset=utf-8';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+function isSafeDriveFetchUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'drive.google.com' ||
+      host === 'lh3.googleusercontent.com' ||
+      host === 'drive.usercontent.google.com' ||
+      host.endsWith('.googleusercontent.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isSafeHttpsUrl(rawUrl: string): boolean {
+  try {
+    return new URL(rawUrl).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+const DRIVE_FILE_ID_RE = /^[a-zA-Z0-9_-]{10,120}$/;
+
+function isValidDriveFileId(fileId: string): boolean {
+  return DRIVE_FILE_ID_RE.test(fileId);
+}
+
+function toProxyDriveUrl(fileId: string): string {
+  return `/api/media/gdrive/${encodeURIComponent(fileId)}`;
+}
+
+function extractGoogleDriveFileId(rawUrl: string): string | null {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return null;
+
+  const proxyMatch = trimmed.match(/^\/api\/media\/gdrive\/([a-zA-Z0-9_-]{10,120})(?:[/?#]|$)/);
+  if (proxyMatch && isValidDriveFileId(proxyMatch[1])) {
+    return proxyMatch[1];
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'lh3.googleusercontent.com' ||
+      host.endsWith('.googleusercontent.com')
+    ) {
+      const m = parsed.pathname.match(/\/d\/([a-zA-Z0-9_-]{10,120})(?:=|[/?#]|$)/);
+      if (m && isValidDriveFileId(m[1])) return m[1];
+    }
+    if (host === 'drive.google.com' || host === 'drive.usercontent.google.com') {
+      const pathMatch = parsed.pathname.match(/\/d\/([a-zA-Z0-9_-]{10,120})(?:[/?#]|$)/);
+      if (pathMatch && isValidDriveFileId(pathMatch[1])) return pathMatch[1];
+      const queryId = parsed.searchParams.get('id')?.trim() || '';
+      if (queryId && isValidDriveFileId(queryId)) return queryId;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function toServedMediaUrl(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) return rawUrl;
+  const driveId = extractGoogleDriveFileId(rawUrl);
+  if (driveId) return toProxyDriveUrl(driveId);
+  return rawUrl;
+}
+
+function getDriveCachePaths(fileId: string): { binPath: string; mimePath: string } | null {
+  if (!isValidDriveFileId(fileId)) return null;
+  ensureUploadsDir();
+  const binPath = path.resolve(UPLOADS_DIR, `gdrive_${fileId}.bin`);
+  const mimePath = path.resolve(UPLOADS_DIR, `gdrive_${fileId}.mime`);
+  if (
+    !binPath.startsWith(UPLOADS_DIR + path.sep) ||
+    !mimePath.startsWith(UPLOADS_DIR + path.sep)
+  ) {
+    return null;
+  }
+  return { binPath, mimePath };
+}
+
+function writeDriveCache(fileId: string, buffer: Buffer, mimeType: string) {
+  const paths = getDriveCachePaths(fileId);
+  if (!paths || buffer.byteLength === 0) return;
+  try {
+    fs.writeFileSync(paths.binPath, buffer);
+    fs.writeFileSync(paths.mimePath, mimeType || 'application/octet-stream', 'utf-8');
+  } catch {
+    // Ignore cache write errors on read-only filesystems
+  }
+}
+
+function readDriveCache(fileId: string): { buffer: Buffer; mimeType: string } | null {
+  const paths = getDriveCachePaths(fileId);
+  if (!paths || !fs.existsSync(paths.binPath)) return null;
+  try {
+    const buffer = fs.readFileSync(paths.binPath);
+    if (buffer.byteLength === 0) return null;
+    const mimeType = fs.existsSync(paths.mimePath)
+      ? fs.readFileSync(paths.mimePath, 'utf-8').trim() || 'image/jpeg'
+      : 'image/jpeg';
+    return { buffer, mimeType };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchDriveFileBuffer(
+  fileId: string,
+  preferredDriveUrl?: string
+): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  if (!isValidDriveFileId(fileId)) return null;
+
+  const cached = readDriveCache(fileId);
+  if (cached) return cached;
+
+  const candidateUrls: string[] = [];
+  if (preferredDriveUrl && isSafeDriveFetchUrl(preferredDriveUrl)) {
+    candidateUrls.push(preferredDriveUrl);
+  }
+  const encodedId = encodeURIComponent(fileId);
+  candidateUrls.push(
+    `https://lh3.googleusercontent.com/d/${encodedId}`,
+    `https://drive.google.com/uc?export=download&id=${encodedId}`
+  );
+
+  const tried = new Set<string>();
+  for (const candidate of candidateUrls) {
+    if (tried.has(candidate) || !isSafeDriveFetchUrl(candidate)) continue;
+    tried.add(candidate);
+    try {
+      const upstream = await fetch(candidate, { redirect: 'follow' });
+      const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (upstream.ok && !contentType.includes('text/html')) {
+        const buffer = Buffer.from(await upstream.arrayBuffer());
+        if (buffer.byteLength > 0) {
+          const mimeType = contentType || 'image/jpeg';
+          writeDriveCache(fileId, buffer, mimeType);
+          return { buffer, mimeType };
+        }
+      }
+    } catch {
+      // Continue to next Drive CDN candidate or GAS owner proxy
+    }
+  }
+
+  // Fallback via owner-authenticated Google Apps Script WebApp ("Execute as: Me")
+  // so devices without Gmail login can always read Drive files.
+  const gasCfg = await getGasConfig();
+  if (gasCfg.webappUrl && isSafeHttpsUrl(gasCfg.webappUrl)) {
+    try {
+      const gasUrl = new URL(gasCfg.webappUrl);
+      gasUrl.searchParams.set('action', 'file');
+      gasUrl.searchParams.set('fileId', fileId);
+      if (gasCfg.secret) gasUrl.searchParams.set('secret', gasCfg.secret);
+
+      const gasRes = await fetch(gasUrl.toString(), { redirect: 'follow' });
+      if (gasRes.ok) {
+        const json = await safeParseJson<{
+          ok?: boolean;
+          mimeType?: string;
+          base64Data?: string;
+        }>(gasRes);
+        if (json?.ok && typeof json.base64Data === 'string' && json.base64Data.length > 0) {
+          const buffer = Buffer.from(json.base64Data, 'base64');
+          if (buffer.byteLength > 0) {
+            const mimeType = json.mimeType || 'image/jpeg';
+            writeDriveCache(fileId, buffer, mimeType);
+            return { buffer, mimeType };
+          }
+        }
+      }
+    } catch (gasErr) {
+      console.warn('GAS file proxy fetch warning:', gasErr);
+    }
+  }
+
+  return null;
+}
+
+async function uploadBufferToGasDrive(params: {
+  fileName: string;
+  mimeType: string;
+  base64Data: string;
+  uploadedBy: string;
+  buffer?: Buffer;
+}): Promise<{
+  gasConfigured: boolean;
+  gasSynced: boolean;
+  gasFile: DriveAsset | null;
+  driveFileId?: string;
+  driveUrl?: string;
+  proxyUrl?: string;
+}> {
+  const gasCfg = await getGasConfig();
+  const gasUrl = gasCfg.webappUrl;
+  const gasSecret = gasCfg.secret;
+  if (!gasUrl || !isSafeHttpsUrl(gasUrl)) {
+    return { gasConfigured: Boolean(gasUrl), gasSynced: false, gasFile: null };
+  }
+
+  try {
+    const gasRes = await fetch(gasUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'uploadMedia',
+        secret: gasSecret,
+        folderId: gasCfg.folderId || undefined,
+        fileName: params.fileName,
+        mimeType: params.mimeType,
+        base64Data: params.base64Data,
+        uploadedBy: params.uploadedBy || 'Guru/Admin',
+      }),
+    });
+    if (gasRes.ok) {
+      const json = await safeParseJson<{ ok?: boolean; file?: DriveAsset }>(gasRes);
+      if (json?.ok && json.file) {
+        const driveFileId =
+          json.file.driveFileId || extractGoogleDriveFileId(json.file.url || '') || undefined;
+        const driveUrl = json.file.url || undefined;
+        const proxyUrl = driveFileId ? toProxyDriveUrl(driveFileId) : driveUrl;
+        if (driveFileId && params.buffer) {
+          writeDriveCache(driveFileId, params.buffer, params.mimeType);
+        }
+        return {
+          gasConfigured: true,
+          gasSynced: true,
+          gasFile: json.file,
+          driveFileId,
+          driveUrl,
+          proxyUrl,
+        };
+      }
+    }
+  } catch (gasErr) {
+    console.warn('GAS upload fallback to local:', gasErr);
+  }
+  return { gasConfigured: true, gasSynced: false, gasFile: null };
+}
+
 async function uploadMediaToDriveAndLocal(params: {
   fileName: string;
   mimeType: string;
   base64Data: string;
   uploadedBy: string;
   idPrefix?: string;
-}): Promise<{ asset: DriveAsset; gasSynced: boolean; gasConfigured: boolean }> {
-  const cleanBase64 = params.base64Data.includes(',')
-    ? params.base64Data.split(',')[1]
-    : params.base64Data;
+}): Promise<{
+  asset: DriveAsset;
+  gasSynced: boolean;
+  gasConfigured: boolean;
+}> {
+  const cleanBase64 = (
+    params.base64Data.includes(',') ? params.base64Data.split(',')[1] : params.base64Data
+  ).replace(/\s+/g, '');
   const buffer = Buffer.from(cleanBase64, 'base64');
   const safeName = `${Date.now()}_${sanitizeFilename(params.fileName)}`;
   ensureUploadsDir();
@@ -363,57 +636,91 @@ async function uploadMediaToDriveAndLocal(params: {
       ? 'video'
       : 'document';
 
-  let asset: DriveAsset = {
-    id: `${params.idPrefix || 'drv'}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+  const gasUpload = await uploadBufferToGasDrive({
+    fileName: params.fileName,
+    mimeType: params.mimeType,
+    base64Data: cleanBase64,
+    uploadedBy: params.uploadedBy || 'Guru/Admin',
+    buffer,
+  });
+
+  const resolvedUrl = gasUpload.proxyUrl || localUrl;
+  const resolvedSource: DriveAsset['source'] = gasUpload.gasSynced
+    ? 'google_drive_gas'
+    : 'local_madrasah';
+
+  const asset: DriveAsset = {
+    id:
+      gasUpload.gasFile?.id ||
+      `${params.idPrefix || 'drv'}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     name: params.fileName,
     mimeType: params.mimeType,
     mediaKind,
     sizeBytes: buffer.byteLength,
-    url: localUrl,
-    source: 'local_madrasah',
+    url: resolvedUrl,
+    driveFileId: gasUpload.driveFileId,
+    driveUrl: gasUpload.driveUrl,
+    source: resolvedSource,
     uploadedBy: params.uploadedBy || 'Guru/Admin',
-    createdAt: new Date().toISOString(),
+    createdAt: gasUpload.gasFile?.createdAt || new Date().toISOString(),
   };
-
-  const gasCfg = await getGasConfig();
-  const gasUrl = gasCfg.webappUrl;
-  const gasSecret = gasCfg.secret;
-  const gasConfigured = Boolean(gasUrl);
-  let gasSynced = false;
-
-  if (gasUrl) {
-    try {
-      const gasRes = await fetch(gasUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'uploadMedia',
-          secret: gasSecret,
-          fileName: params.fileName,
-          mimeType: params.mimeType,
-          base64Data: cleanBase64,
-          uploadedBy: params.uploadedBy || 'Guru/Admin',
-        }),
-      });
-      if (gasRes.ok) {
-        const json = await safeParseJson<{ ok?: boolean; file?: DriveAsset }>(gasRes);
-        if (json?.ok && json.file) {
-          asset = {
-            ...json.file,
-            driveUrl: json.file.url,
-            url: IS_SERVERLESS ? json.file.url : localUrl,
-          };
-          gasSynced = true;
-        }
-      }
-    } catch (gasErr) {
-      console.warn('GAS upload fallback to local:', gasErr);
-    }
-  }
 
   await saveDriveAsset(asset);
   invalidateGasListCache();
-  return { asset, gasSynced, gasConfigured };
+  return {
+    asset,
+    gasSynced: gasUpload.gasSynced,
+    gasConfigured: gasUpload.gasConfigured,
+  };
+}
+
+async function promoteLocalUploadToDrive(
+  localUploadUrl: string,
+  uploadedBy: string
+): Promise<string> {
+  const relName = path.basename(localUploadUrl.replace(/^\/uploads\//, ''));
+  if (!relName) return localUploadUrl;
+
+  const db = await loadDb();
+  const existingAsset = db.driveAssets.find(
+    (a) =>
+      (a.url === localUploadUrl || a.name === relName) &&
+      (a.driveFileId || extractGoogleDriveFileId(a.driveUrl || a.url))
+  );
+  const existingDriveId =
+    existingAsset?.driveFileId ||
+    extractGoogleDriveFileId(existingAsset?.driveUrl || existingAsset?.url || '');
+  if (existingDriveId) {
+    return toProxyDriveUrl(existingDriveId);
+  }
+
+  const absPath = path.resolve(UPLOADS_DIR, relName);
+  if (!absPath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(absPath)) {
+    return localUploadUrl;
+  }
+
+  const gasCfg = await getGasConfig();
+  if (!gasCfg.webappUrl) {
+    return localUploadUrl;
+  }
+
+  try {
+    const buffer = fs.readFileSync(absPath);
+    const mimeType = guessMimeTypeFromFilename(relName);
+    const gasUpload = await uploadBufferToGasDrive({
+      fileName: relName,
+      mimeType,
+      base64Data: buffer.toString('base64'),
+      uploadedBy,
+      buffer,
+    });
+    if (gasUpload.gasSynced && gasUpload.proxyUrl) {
+      return gasUpload.proxyUrl;
+    }
+  } catch (err) {
+    console.warn('Promote local upload to Drive skipped:', err);
+  }
+  return localUploadUrl;
 }
 
 async function normalizeMediaUrl(
@@ -425,9 +732,19 @@ async function normalizeMediaUrl(
   const trimmed = rawUrl.trim();
   const match = trimmed.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s);
   if (!match) {
+    const driveId = extractGoogleDriveFileId(trimmed);
+    if (driveId) {
+      return toProxyDriveUrl(driveId);
+    }
+    if (trimmed.startsWith('/uploads/')) {
+      return promoteLocalUploadToDrive(trimmed, uploadedBy);
+    }
     return isSafeHttpOrRelativeUrl(trimmed) ? trimmed : undefined;
   }
-  const mimeType = match[1];
+  const mimeType = match[1].toLowerCase();
+  if (!['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif'].includes(mimeType)) {
+    return undefined;
+  }
   const ext = mimeType.includes('png')
     ? 'png'
     : mimeType.includes('webp')
@@ -554,12 +871,14 @@ function toSafeQuestion(
     cognitiveLevel: q.cognitiveLevel,
     stimulusTitle: q.stimulusTitle,
     stimulusPassage: q.stimulusPassage,
-    imageUrl: q.imageUrl,
+    imageUrl: toServedMediaUrl(q.imageUrl),
     imageCaption: q.imageCaption,
-    videoUrl: q.videoUrl,
+    videoUrl: toServedMediaUrl(q.videoUrl),
     videoCaption: q.videoCaption,
     prompt: q.prompt,
-    options: orderedOptions,
+    options: (orderedOptions || []).map((opt) =>
+      opt.imageUrl ? { ...opt, imageUrl: toServedMediaUrl(opt.imageUrl) } : opt
+    ),
     categoryLabels:
       q.type === 'pgk_kategori'
         ? q.categoryLabels ||
@@ -704,6 +1023,75 @@ export function createApiApp(): express.Express {
       etag: true,
     })
   );
+
+  // Public same-origin Google Drive media proxy so all student/teacher devices
+  // can load Drive-hosted images/videos seamlessly without Gmail login.
+  app.get('/api/media/gdrive/:fileId', async (req, res) => {
+    try {
+      const fileId = String(req.params.fileId || '').trim();
+      if (!isValidDriveFileId(fileId)) {
+        return res.status(400).json({ error: 'ID berkas Google Drive tidak valid.' });
+      }
+      const media = await fetchDriveFileBuffer(fileId);
+      if (!media) {
+        return res.status(404).json({ error: 'Berkas media Google Drive tidak ditemukan.' });
+      }
+      res.setHeader('Content-Type', media.mimeType || 'application/octet-stream');
+      res.setHeader('Cache-Control', 'public, max-age=604800');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.send(media.buffer);
+    } catch {
+      return res.status(404).json({ error: 'Berkas media Google Drive tidak ditemukan.' });
+    }
+  });
+
+  // Resilient multi-device /uploads handler: serve local disk if present, otherwise
+  // recover from Google Drive (via Drive CDN or GAS owner proxy) and cache locally.
+  app.get('/uploads/:filename', async (req, res, next) => {
+    try {
+      const safeFile = path.basename(String(req.params.filename || ''));
+      if (!safeFile) {
+        return res.status(404).json({ error: 'Berkas media tidak ditemukan.' });
+      }
+      ensureUploadsDir();
+      const destPath = path.resolve(UPLOADS_DIR, safeFile);
+      if (!destPath.startsWith(UPLOADS_DIR + path.sep)) {
+        return res.status(400).json({ error: 'Nama berkas tidak valid.' });
+      }
+      if (fs.existsSync(destPath)) {
+        return next();
+      }
+
+      const db = await loadDb();
+      const asset = db.driveAssets.find(
+        (d) => d.url === `/uploads/${safeFile}` || d.name === safeFile
+      );
+      const driveId =
+        asset?.driveFileId || extractGoogleDriveFileId(asset?.driveUrl || asset?.url || '');
+      if (driveId) {
+        const media = await fetchDriveFileBuffer(driveId, asset?.driveUrl);
+        if (media) {
+          try {
+            fs.writeFileSync(destPath, media.buffer);
+          } catch {
+            // Ignore cache write errors
+          }
+          res.setHeader(
+            'Content-Type',
+            media.mimeType || asset?.mimeType || guessMimeTypeFromFilename(safeFile)
+          );
+          res.setHeader('Cache-Control', 'public, max-age=604800');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          return res.send(media.buffer);
+        }
+      }
+
+      return res.status(404).json({ error: 'Berkas media tidak ditemukan.' });
+    } catch {
+      return res.status(404).json({ error: 'Berkas media tidak ditemukan.' });
+    }
+  });
+
   app.use(
     '/uploads',
     express.static(UPLOADS_DIR, {
@@ -843,6 +1231,7 @@ export function createApiApp(): express.Express {
         };
       }
       url.searchParams.set('action', 'list');
+      if (cfg.folderId) url.searchParams.set('folderId', cfg.folderId);
       if (gasSecret) url.searchParams.set('secret', gasSecret);
       const response = await fetch(url.toString());
       const latencyMs = Date.now() - started;
@@ -946,7 +1335,13 @@ export function createApiApp(): express.Express {
   app.get('/api/settings', async (_req, res) => {
     try {
       const settings = await getSiteSettings();
-      res.json({ settings });
+      res.json({
+        settings: {
+          ...settings,
+          logoUrl: toServedMediaUrl(settings.logoUrl) ?? '',
+          backgroundImageUrl: toServedMediaUrl(settings.backgroundImageUrl) ?? '',
+        },
+      });
     } catch (err) {
       console.error('Get settings error:', err);
       res.json({ settings: DEFAULT_SITE_SETTINGS });
@@ -1722,6 +2117,25 @@ export function createApiApp(): express.Express {
         if (q.imageUrl) {
           q.imageUrl = await normalizeMediaUrl(q.imageUrl, authorName, 'q_imp');
         }
+        if (q.videoUrl) {
+          q.videoUrl = await normalizeMediaUrl(q.videoUrl, authorName, 'v_imp');
+        }
+        if (Array.isArray(q.options) && q.options.length > 0) {
+          q.options = await Promise.all(
+            q.options.map(async (opt) =>
+              opt.imageUrl
+                ? {
+                    ...opt,
+                    imageUrl: await normalizeMediaUrl(
+                      opt.imageUrl,
+                      authorName,
+                      `opt_${opt.label || 'x'}`
+                    ),
+                  }
+                : opt
+            )
+          );
+        }
         preparedQuestions.push(q);
       }
 
@@ -1770,7 +2184,7 @@ export function createApiApp(): express.Express {
     async (req: AuthedRequest, res) => {
       try {
         const authUser = req.authUser!;
-        const db = await loadDb();
+        const db = await loadDb({ forceFresh: true });
         if (authUser.role === 'guru') {
           const targetAsm = db.assessments.find((a) => a.id === req.params.assessmentId);
           if (!targetAsm || targetAsm.assignedTeacherId !== authUser.id) {
@@ -1781,7 +2195,15 @@ export function createApiApp(): express.Express {
         }
         const questions = db.questions
           .filter((q) => q.assessmentId === req.params.assessmentId)
-          .sort((a, b) => a.orderNumber - b.orderNumber);
+          .sort((a, b) => a.orderNumber - b.orderNumber)
+          .map((q) => ({
+            ...q,
+            imageUrl: toServedMediaUrl(q.imageUrl),
+            videoUrl: toServedMediaUrl(q.videoUrl),
+            options: (q.options || []).map((opt) =>
+              opt.imageUrl ? { ...opt, imageUrl: toServedMediaUrl(opt.imageUrl) } : opt
+            ),
+          }));
         res.json({ questions });
       } catch {
         res.status(500).json({ error: 'Gagal memuat bank soal.' });
@@ -2408,11 +2830,11 @@ export function createApiApp(): express.Express {
   // Google Drive via Google Apps Script Proxy + Local Madrasah Media Gallery
   app.get('/api/drive/files', requireRoles('admin', 'guru'), async (req, res) => {
     try {
-      const db = await loadDb();
+      const forceFresh = req.query.fresh === '1';
+      const db = await loadDb({ forceFresh: true });
       const gasCfg = await getGasConfig();
       const gasUrl = gasCfg.webappUrl;
       const gasSecret = gasCfg.secret;
-      const forceFresh = req.query.fresh === '1';
 
       let remoteFiles: DriveAsset[] = [];
       let gasReachable = false;
@@ -2424,10 +2846,11 @@ export function createApiApp(): express.Express {
       ) {
         remoteFiles = cachedGasFiles.files;
         gasReachable = cachedGasFiles.gasReachable;
-      } else if (gasUrl) {
+      } else if (gasUrl && isSafeHttpsUrl(gasUrl)) {
         try {
           const url = new URL(gasUrl);
           url.searchParams.set('action', 'list');
+          if (gasCfg.folderId) url.searchParams.set('folderId', gasCfg.folderId);
           if (gasSecret) url.searchParams.set('secret', gasSecret);
           const response = await fetch(url.toString());
           if (response.ok) {
@@ -2443,8 +2866,47 @@ export function createApiApp(): express.Express {
         cachedGasFiles = { files: remoteFiles, gasReachable, fetchedAt: Date.now() };
       }
 
-      const merged = [...remoteFiles, ...db.driveAssets];
-      res.json({ files: merged, gasReachable });
+      const normalizeAssetForClient = (item: DriveAsset): DriveAsset => {
+        const driveId = item.driveFileId || extractGoogleDriveFileId(item.driveUrl || item.url);
+        if (!driveId) return item;
+        const originalDriveUrl =
+          item.driveUrl ||
+          (item.url && !item.url.startsWith('/') ? item.url : undefined) ||
+          (item.mediaKind === 'image'
+            ? `https://lh3.googleusercontent.com/d/${driveId}`
+            : `https://drive.google.com/file/d/${driveId}/view`);
+        return {
+          ...item,
+          driveFileId: driveId,
+          driveUrl: originalDriveUrl,
+          url: toProxyDriveUrl(driveId),
+          source: 'google_drive_gas',
+        };
+      };
+
+      const seenDriveIds = new Set<string>();
+      const normalizedDbAssets = db.driveAssets.map((a) => {
+        const norm = normalizeAssetForClient(a);
+        if (norm.driveFileId) seenDriveIds.add(norm.driveFileId);
+        return norm;
+      });
+      const dedupedRemoteAssets = remoteFiles
+        .map(normalizeAssetForClient)
+        .filter((item) => {
+          if (!item.driveFileId) return true;
+          if (seenDriveIds.has(item.driveFileId)) return false;
+          seenDriveIds.add(item.driveFileId);
+          return true;
+        });
+
+      const merged = [...normalizedDbAssets, ...dedupedRemoteAssets].sort((a, b) =>
+        String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+      );
+
+      res.json({
+        files: merged,
+        gasReachable,
+      });
     } catch {
       res.status(500).json({ error: 'Gagal memuat file media Google Drive.' });
     }
@@ -2476,48 +2938,70 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/drive/sync-all', requireRoles('admin', 'guru'), async (_req, res) => {
+  app.post('/api/drive/sync-all', requireRoles('admin', 'guru'), async (req: AuthedRequest, res) => {
     try {
       const gasCfg = await getGasConfig();
       const gasUrl = gasCfg.webappUrl;
-      const gasSecret = gasCfg.secret;
-      if (!gasUrl) {
+      if (!gasUrl || !isSafeHttpsUrl(gasUrl)) {
         return res.status(400).json({
-          error: 'URL WebApp Google Apps Script belum disetel di pengaturan Admin atau Secrets.',
+          error:
+            'URL WebApp Google Apps Script belum aktif. Isi & simpan di menu Admin -> Supabase & GAS agar seluruh gambar tersimpan di Google Drive.',
         });
       }
 
-      const db = await loadDb();
-      const pending = db.driveAssets.filter(
-        (a) => a.source === 'local_madrasah' && a.url.startsWith('/uploads/')
-      );
+      const db = await loadDb({ forceFresh: true });
       let syncedCount = 0;
+      const migratedUrlMap = new Map<string, string>();
+      const actorName = req.authUser?.name || 'Sync Google Drive';
 
-      for (const item of pending) {
-        const relPath = item.url.replace(/^\/uploads\//, '');
-        const absPath = path.resolve(UPLOADS_DIR, relPath);
-        if (!absPath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(absPath)) continue;
-        const base64Data = fs.readFileSync(absPath).toString('base64');
-        const gasRes = await fetch(gasUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            action: 'uploadMedia',
-            secret: gasSecret,
-            fileName: item.name,
-            mimeType: item.mimeType,
-            base64Data,
-            uploadedBy: item.uploadedBy,
-          }),
-        });
-        if (gasRes.ok) {
-          const json = await safeParseJson<{ ok?: boolean; file?: DriveAsset }>(gasRes);
-          if (json?.ok && json.file) {
-            await removeDriveAsset(item.id);
+      for (const item of db.driveAssets) {
+        const existingDriveId =
+          item.driveFileId || extractGoogleDriveFileId(item.driveUrl || item.url);
+        if (item.url.startsWith('/uploads/')) {
+          if (existingDriveId) {
+            const proxyUrl = toProxyDriveUrl(existingDriveId);
+            migratedUrlMap.set(item.url, proxyUrl);
             await saveDriveAsset({
               ...item,
-              driveFileId: json.file.driveFileId,
-              driveUrl: json.file.url,
+              url: proxyUrl,
+              driveFileId: existingDriveId,
+              source: 'google_drive_gas',
+            });
+            syncedCount += 1;
+            continue;
+          }
+
+          const relPath = path.basename(item.url.replace(/^\/uploads\//, ''));
+          const absPath = path.resolve(UPLOADS_DIR, relPath);
+          if (!absPath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(absPath)) continue;
+          const buffer = fs.readFileSync(absPath);
+          const gasUpload = await uploadBufferToGasDrive({
+            fileName: item.name || relPath,
+            mimeType: item.mimeType || guessMimeTypeFromFilename(relPath),
+            base64Data: buffer.toString('base64'),
+            uploadedBy: item.uploadedBy || actorName,
+            buffer,
+          });
+          if (gasUpload.gasSynced && gasUpload.proxyUrl) {
+            migratedUrlMap.set(item.url, gasUpload.proxyUrl);
+            await saveDriveAsset({
+              ...item,
+              url: gasUpload.proxyUrl,
+              driveFileId: gasUpload.driveFileId,
+              driveUrl: gasUpload.driveUrl,
+              source: 'google_drive_gas',
+            });
+            syncedCount += 1;
+          }
+        } else if (existingDriveId) {
+          const proxyUrl = toProxyDriveUrl(existingDriveId);
+          if (item.url !== proxyUrl || item.source !== 'google_drive_gas') {
+            migratedUrlMap.set(item.url, proxyUrl);
+            await saveDriveAsset({
+              ...item,
+              url: proxyUrl,
+              driveFileId: existingDriveId,
+              driveUrl: item.driveUrl || item.url,
               source: 'google_drive_gas',
             });
             syncedCount += 1;
@@ -2525,8 +3009,78 @@ export function createApiApp(): express.Express {
         }
       }
 
+      const migrateAnyUrl = async (rawUrl: string | undefined): Promise<string | undefined> => {
+        if (!rawUrl) return rawUrl;
+        const driveId = extractGoogleDriveFileId(rawUrl);
+        if (driveId) {
+          const proxy = toProxyDriveUrl(driveId);
+          return proxy !== rawUrl ? proxy : rawUrl;
+        }
+        if (rawUrl.startsWith('/uploads/')) {
+          const promoted =
+            migratedUrlMap.get(rawUrl) || (await promoteLocalUploadToDrive(rawUrl, actorName));
+          if (promoted !== rawUrl) {
+            migratedUrlMap.set(rawUrl, promoted);
+          }
+          return promoted;
+        }
+        return rawUrl;
+      };
+
+      const updatedQuestions: Question[] = [];
+      for (const q of db.questions) {
+        let changed = false;
+        const nextImageUrl = await migrateAnyUrl(q.imageUrl);
+        if (nextImageUrl !== q.imageUrl) changed = true;
+
+        const nextVideoUrl = await migrateAnyUrl(q.videoUrl);
+        if (nextVideoUrl !== q.videoUrl) changed = true;
+
+        const nextOptions = await Promise.all(
+          (q.options || []).map(async (opt) => {
+            if (!opt.imageUrl) return opt;
+            const nextOptImg = await migrateAnyUrl(opt.imageUrl);
+            if (nextOptImg !== opt.imageUrl) {
+              changed = true;
+              return { ...opt, imageUrl: nextOptImg };
+            }
+            return opt;
+          })
+        );
+        if (changed) {
+          updatedQuestions.push({
+            ...q,
+            imageUrl: nextImageUrl,
+            videoUrl: nextVideoUrl,
+            options: nextOptions,
+          });
+        }
+      }
+      if (updatedQuestions.length > 0) {
+        await upsertQuestionsBatch(updatedQuestions);
+      }
+
+      // Also migrate logo/background URLs in siteSettings if needed
+      const currentSettings = await getSiteSettings();
+      const nextLogo = (await migrateAnyUrl(currentSettings.logoUrl)) ?? currentSettings.logoUrl;
+      const nextBg =
+        (await migrateAnyUrl(currentSettings.backgroundImageUrl)) ??
+        currentSettings.backgroundImageUrl;
+      if (nextLogo !== currentSettings.logoUrl || nextBg !== currentSettings.backgroundImageUrl) {
+        await saveSiteSettings({
+          ...currentSettings,
+          logoUrl: nextLogo,
+          backgroundImageUrl: nextBg,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+
       invalidateGasListCache();
-      res.json({ ok: true, syncedCount });
+      res.json({
+        ok: true,
+        syncedCount,
+        migratedQuestionsCount: updatedQuestions.length,
+      });
     } catch (err) {
       console.error('Sync all drive error:', err);
       res.status(500).json({ error: 'Gagal menyinkronkan media ke Google Drive.' });
@@ -2597,6 +3151,7 @@ export function createApiApp(): express.Express {
               body: JSON.stringify({
                 action: 'backupScoresCsv',
                 secret: gasSecret,
+                folderId: gasCfg.folderId || undefined,
                 fileName,
                 csvContent,
               }),

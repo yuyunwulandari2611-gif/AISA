@@ -221,7 +221,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const asmJson = asmRes.ok ? await asmRes.json() : { assessments: [] };
     const subJson = subRes.ok ? await subRes.json() : { submissions: [] };
     const logJson = logRes.ok ? await logRes.json() : { logs: [] };
-    const drvJson = drvRes.ok ? await drvRes.json() : { files: [], gasReachable: false };
+    const drvJson = drvRes.ok
+      ? await drvRes.json()
+      : { files: [], gasReachable: false };
     const setJson = setRes.ok ? await setRes.json() : {};
     const usrJson = usrRes && usrRes.ok ? await usrRes.json() : { students: [], staff: [] };
     const intJson = intRes && intRes.ok ? await intRes.json() : {};

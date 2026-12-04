@@ -24,6 +24,7 @@ import type {
   SupabaseTestResult,
 } from '../types/cbt.ts';
 import { authFetch } from '../lib/authClient.ts';
+import { prepareUploadImagePayload } from '../lib/imageUploadHelper.ts';
 
 interface DriveManagerProps {
   assets: DriveAsset[];
@@ -47,28 +48,24 @@ export const DriveMediaManager: React.FC<DriveManagerProps> = ({
   const [syncingAll, setSyncingAll] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
-  const pendingLocalCount = assets.filter(
-    (a) => a.source === 'local_madrasah' && a.url.startsWith('/uploads/')
-  ).length;
+  const pendingLocalCount = assets.filter((a) => a.url.startsWith('/uploads/')).length;
 
   const uploadSingleFile = async (file: File) => {
     setUploading(true);
     setSyncNotice(null);
     try {
-      const base64Data = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result));
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
-      });
+      const prepared = await prepareUploadImagePayload(
+        file,
+        file.type?.startsWith('video/') ? 'video' : 'image'
+      );
 
       const res = await authFetch('/api/drive/upload', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          fileName: file.name,
-          mimeType: file.type || 'application/octet-stream',
-          base64Data,
+          fileName: prepared.fileName,
+          mimeType: prepared.mimeType,
+          base64Data: prepared.base64Data,
           uploadedBy: uploaderName,
         }),
       });
@@ -76,8 +73,8 @@ export const DriveMediaManager: React.FC<DriveManagerProps> = ({
       if (res.ok) {
         setSyncNotice(
           json.gasSynced
-            ? `Berkas "${file.name}" otomatis terunggah ke Google Drive (tanpa login).`
-            : `Berkas "${file.name}" tersimpan di Galeri Server Madrasah (otomatis terunggah ke Google Drive saat GAS_DRIVE_WEBAPP_URL aktif).`
+            ? `Berkas "${file.name}" tersimpan di Google Drive pemilik dan dapat diakses semua perangkat tanpa login Gmail.`
+            : `Berkas "${file.name}" tersimpan sementara di server. Hubungkan WebApp GAS di menu Supabase & GAS lalu klik Sinkron ke Google Drive.`
         );
       }
       await onRefresh();
@@ -103,7 +100,13 @@ export const DriveMediaManager: React.FC<DriveManagerProps> = ({
         setSyncNotice(data.error || 'Gagal menyinkronkan ke Google Drive.');
         return;
       }
-      setSyncNotice(`${data.syncedCount} berkas berhasil disinkronkan ke Google Drive tanpa login.`);
+      const qMsg =
+        data.migratedQuestionsCount > 0
+          ? ` dan ${data.migratedQuestionsCount} butir soal diperbarui URL gambarnya.`
+          : '.';
+      setSyncNotice(
+        `${data.syncedCount} berkas media berhasil disinkronkan ke Google Drive${qMsg}`
+      );
       await onRefresh();
     } finally {
       setSyncingAll(false);
@@ -145,9 +148,9 @@ export const DriveMediaManager: React.FC<DriveManagerProps> = ({
             Manajer Google Drive &amp; Media Soal
           </h2>
           <p className="text-xs text-slate-600 mt-1">
-            Semua gambar soal otomatis diunggah ke Google Drive tanpa login akun melalui layanan
-            server Google Apps Script (
-            {gasReachable ? 'WebApp GAS Terhubung' : 'Mode Galeri Lokal · Siap Sinkron GAS'}).
+            Seluruh gambar dan media soal disimpan di Google Drive pemilik (hemat penyimpanan
+            Supabase) dan disalurkan ke perangkat peserta tanpa login Gmail (
+            {gasReachable ? 'WebApp GAS Terhubung' : 'Mode Galeri Sementara Server'}).
           </p>
         </div>
 
@@ -161,7 +164,9 @@ export const DriveMediaManager: React.FC<DriveManagerProps> = ({
             >
               <CloudUpload className="w-4 h-4" />
               <span>
-                {syncingAll ? 'Menyinkronkan...' : `Sinkron ${pendingLocalCount} Media ke Drive`}
+                {syncingAll
+                  ? 'Menyinkronkan...'
+                  : `Sinkron ${pendingLocalCount} Media ke Google Drive`}
               </span>
             </button>
           )}
@@ -235,6 +240,7 @@ export const DriveMediaManager: React.FC<DriveManagerProps> = ({
                         <img
                           src={asset.url}
                           alt={asset.name}
+                          referrerPolicy="no-referrer"
                           className="w-10 h-10 rounded border border-slate-200 object-cover bg-slate-50 shrink-0"
                         />
                       ) : asset.mediaKind === 'video' ? (
@@ -258,8 +264,8 @@ export const DriveMediaManager: React.FC<DriveManagerProps> = ({
                     <div className="flex items-center gap-2">
                       <span>
                         {asset.source === 'google_drive_gas'
-                          ? 'Google Drive (GAS · Tanpa Login)'
-                          : 'Galeri Server Madrasah'}
+                          ? 'Google Drive (GAS · Tanpa Login Gmail)'
+                          : 'Galeri Sementara Server'}
                       </span>
                       {asset.driveUrl && (
                         <a

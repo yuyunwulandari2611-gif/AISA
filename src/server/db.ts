@@ -1615,16 +1615,20 @@ export async function deleteStaffById(id: string): Promise<void> {
 
 export async function saveDriveAsset(asset: DriveAsset): Promise<DriveAsset> {
   const dbData = ensureLocalStore();
-  dbData.driveAssets.unshift(asset);
+  const idx = dbData.driveAssets.findIndex((d) => d.id === asset.id);
+  if (idx >= 0) dbData.driveAssets[idx] = asset;
+  else dbData.driveAssets.unshift(asset);
   saveLocalStore(dbData);
 
   if (cachedDb) {
-    cachedDb.driveAssets.unshift(asset);
+    const cIdx = cachedDb.driveAssets.findIndex((d) => d.id === asset.id);
+    if (cIdx >= 0) cachedDb.driveAssets[cIdx] = asset;
+    else cachedDb.driveAssets.unshift(asset);
   }
 
   const sb = getSupabase();
   if (sb) {
-    await sb.from('drive_assets').upsert({
+    const { error } = await sb.from('drive_assets').upsert({
       id: asset.id,
       name: asset.name,
       mime_type: asset.mimeType,
@@ -1636,6 +1640,9 @@ export async function saveDriveAsset(asset: DriveAsset): Promise<DriveAsset> {
       uploaded_by: asset.uploadedBy,
       created_at: asset.createdAt,
     });
+    if (error) {
+      console.warn('[CBT] Supabase saveDriveAsset warning:', error.message);
+    }
   }
   return asset;
 }

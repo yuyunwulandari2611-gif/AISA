@@ -186,22 +186,26 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  * GOOGLE APPS SCRIPT (Code.gs) - PENGELOLA GOOGLE DRIVE CBT
  * MI MA'ARIF AL IHSAN SOBOREJO
  *
- * Petunjuk Pemasangan:
- * 1. Buka https://script.google.com -> Buat Proyek Baru.
+ * Petunjuk Pemasangan (Semua gambar disimpan di Google Drive pemilik):
+ * 1. Masuk ke https://script.google.com menggunakan akun Google pemilik Drive -> Proyek Baru.
  * 2. Tempel seluruh kode ini ke file Code.gs.
- * 3. Buat folder di Google Drive untuk CBT, salin ID foldernya ke DRIVE_FOLDER_ID.
- * 4. Isi SHARED_SECRET yang sama dengan env var GAS_API_SECRET di aplikasi.
+ * 3. Buat folder di Google Drive untuk CBT, salin ID foldernya (opsional, atau atur via Admin).
+ * 4. Jika memakai SHARED_SECRET, samakan dengan GAS API Secret di Dashboard Admin.
  * 5. Klik Deploy -> New deployment -> Web app:
- *    - Execute as: Me
+ *    - Execute as: Me (agar semua perangkat siswa bisa akses tanpa login Gmail)
  *    - Who has access: Anyone
- * 6. Salin URL Web App (/exec) ke env var GAS_DRIVE_WEBAPP_URL di Secrets.
+ * 6. Salin URL Web App (/exec) ke menu Admin -> Supabase & GAS.
  * =========================================================================
  */
 
 const DRIVE_FOLDER_ID = 'GANTI_DENGAN_ID_FOLDER_GOOGLE_DRIVE_MADRASAH';
 const SHARED_SECRET = 'GANTI_DENGAN_RAHASIA_CBT_AL_IHSAN';
 
-function getTargetFolder() {
+function getTargetFolder(overrideFolderId) {
+  const cleanOverride = (overrideFolderId || '').trim();
+  if (cleanOverride && !cleanOverride.startsWith('GANTI_')) {
+    return DriveApp.getFolderById(cleanOverride);
+  }
   if (DRIVE_FOLDER_ID && !DRIVE_FOLDER_ID.startsWith('GANTI_')) {
     return DriveApp.getFolderById(DRIVE_FOLDER_ID);
   }
@@ -227,7 +231,25 @@ function doGet(e) {
   }
 
   const action = params.action || 'list';
-  const folder = getTargetFolder();
+
+  // Stream file media langsung via pemilik Drive agar perangkat lain selalu bisa membuka tanpa login Gmail
+  if (action === 'file' && params.fileId) {
+    try {
+      const f = DriveApp.getFileById(params.fileId);
+      const blob = f.getBlob();
+      return jsonResponse({
+        ok: true,
+        id: f.getId(),
+        name: f.getName(),
+        mimeType: blob.getContentType() || f.getMimeType(),
+        base64Data: Utilities.base64Encode(blob.getBytes())
+      });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: 'File tidak ditemukan: ' + err });
+    }
+  }
+
+  const folder = getTargetFolder(params.folderId);
 
   if (action === 'list') {
     const files = folder.getFiles();
@@ -267,7 +289,7 @@ function doPost(e) {
     return jsonResponse({ ok: false, error: 'Unauthorized secret' });
   }
 
-  const folder = getTargetFolder();
+  const folder = getTargetFolder(body.folderId);
 
   if (body.action === 'uploadMedia') {
     const bytes = Utilities.base64Decode(body.base64Data);
@@ -317,3 +339,4 @@ function doPost(e) {
   return jsonResponse({ ok: false, error: 'Unknown action' });
 }
 `;
+

@@ -177,9 +177,9 @@ export const DriveMediaManager: React.FC<DriveManagerProps> = ({
             Manajer Google Drive &amp; Media Soal
           </h2>
           <p className="text-xs text-slate-600 mt-1">
-            Seluruh gambar dan media soal disimpan di Google Drive pemilik (hemat penyimpanan
-            Supabase) dan disalurkan ke perangkat peserta tanpa login Gmail (
-            {gasReachable ? 'WebApp GAS Terhubung' : 'Mode Galeri Sementara Server'}).
+            Seluruh gambar dan media soal otomatis tersimpan ke Google Drive pemilik (hemat
+            penyimpanan Supabase) dan disalurkan ke perangkat peserta tanpa login Gmail (
+            {gasReachable ? 'WebApp GAS Terhubung · Sinkron Otomatis Aktif' : 'Belum Terhubung GAS — Media Tertahan Lokal'}).
           </p>
         </div>
 
@@ -195,7 +195,7 @@ export const DriveMediaManager: React.FC<DriveManagerProps> = ({
               <span>
                 {syncingAll
                   ? 'Menyinkronkan...'
-                  : `Sinkron ${pendingLocalCount} Media ke Google Drive`}
+                  : `Sinkron Ulang ${pendingLocalCount} Media ke Google Drive`}
               </span>
             </button>
           )}
@@ -396,6 +396,7 @@ interface IntegrationConfigPanelProps {
   supabaseSql: string;
   gasCode: string;
   onStatusChange?: (next: IntegrationStatus) => void;
+  onDriveRefresh?: () => Promise<void>;
 }
 
 export const IntegrationConfigPanel: React.FC<IntegrationConfigPanelProps> = ({
@@ -403,6 +404,7 @@ export const IntegrationConfigPanel: React.FC<IntegrationConfigPanelProps> = ({
   supabaseSql,
   gasCode,
   onStatusChange,
+  onDriveRefresh,
 }) => {
   const [status, setStatus] = useState<IntegrationStatus | null>(initialStatus);
   const [activeCodeTab, setActiveCodeTab] = useState<'supabase' | 'gas'>('supabase');
@@ -543,16 +545,25 @@ export const IntegrationConfigPanel: React.FC<IntegrationConfigPanelProps> = ({
       }
       if (data.status) applyStatus(data.status);
       setGasSecretInput('');
+      const autoSyncSuffix =
+        data.autoSyncedCount > 0
+          ? ` ${data.autoSyncedCount} media lokal otomatis disinkronkan ke Google Drive.`
+          : '';
       setGasSaveNotice(
         data.warning
-          ? { type: 'warning', text: data.warning }
+          ? { type: 'warning', text: `${data.warning}${autoSyncSuffix}` }
           : {
               type: 'success',
-              text: data.savedToSupabase
-                ? 'Pengaturan Google Apps Script berhasil disimpan permanen ke Supabase dan langsung aktif.'
-                : 'Pengaturan Google Apps Script berhasil disimpan dan langsung aktif.',
+              text: `${
+                data.savedToSupabase
+                  ? 'Pengaturan Google Apps Script berhasil disimpan permanen ke Supabase dan langsung aktif.'
+                  : 'Pengaturan Google Apps Script berhasil disimpan dan langsung aktif.'
+              }${autoSyncSuffix}`,
             }
       );
+      if (onDriveRefresh) {
+        await onDriveRefresh();
+      }
     } catch {
       setGasSaveNotice({
         type: 'error',

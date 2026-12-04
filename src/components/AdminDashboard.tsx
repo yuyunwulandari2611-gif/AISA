@@ -208,7 +208,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       authFetch('/api/assessments'),
       authFetch('/api/submissions'),
       authFetch('/api/anti-cheat/logs'),
-      authFetch('/api/drive/files'),
+      authFetch('/api/drive/files?fresh=1'),
       fetch('/api/settings'),
     ];
     const adminPromises = isAdmin
@@ -2437,6 +2437,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               supabaseSql={supabaseSql}
               gasCode={gasCode}
               onStatusChange={(next) => setIntegrationStatus(next)}
+              onDriveRefresh={loadAllData}
             />
           )}
         </main>

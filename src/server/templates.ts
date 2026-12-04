@@ -225,118 +225,131 @@ function isAuthorized(secretParam) {
 }
 
 function doGet(e) {
-  const params = (e && e.parameter) ? e.parameter : {};
-  if (!isAuthorized(params.secret)) {
-    return jsonResponse({ ok: false, error: 'Unauthorized secret' });
-  }
-
-  const action = params.action || 'list';
-
-  // Stream file media langsung via pemilik Drive agar perangkat lain selalu bisa membuka tanpa login Gmail
-  if (action === 'file' && params.fileId) {
-    try {
-      const f = DriveApp.getFileById(params.fileId);
-      const blob = f.getBlob();
-      return jsonResponse({
-        ok: true,
-        id: f.getId(),
-        name: f.getName(),
-        mimeType: blob.getContentType() || f.getMimeType(),
-        base64Data: Utilities.base64Encode(blob.getBytes())
-      });
-    } catch (err) {
-      return jsonResponse({ ok: false, error: 'File tidak ditemukan: ' + err });
+  try {
+    const params = (e && e.parameter) ? e.parameter : {};
+    if (!isAuthorized(params.secret)) {
+      return jsonResponse({ ok: false, error: 'Unauthorized secret' });
     }
-  }
 
-  const folder = getTargetFolder(params.folderId);
+    const action = params.action || 'list';
 
-  if (action === 'list') {
-    const files = folder.getFiles();
-    const items = [];
-    while (files.hasNext()) {
-      const f = files.next();
-      const mime = f.getMimeType();
-      let mediaKind = 'document';
-      if (mime.indexOf('image/') === 0) mediaKind = 'image';
-      else if (mime.indexOf('video/') === 0) mediaKind = 'video';
-      else if (mime.indexOf('spreadsheet') !== -1 || mime.indexOf('csv') !== -1) mediaKind = 'spreadsheet';
-
-      items.push({
-        id: 'gas-' + f.getId(),
-        driveFileId: f.getId(),
-        name: f.getName(),
-        mimeType: mime,
-        mediaKind: mediaKind,
-        sizeBytes: f.getSize(),
-        url: mime.indexOf('image/') === 0
-          ? 'https://lh3.googleusercontent.com/d/' + f.getId()
-          : 'https://drive.google.com/uc?export=download&id=' + f.getId(),
-        source: 'google_drive_gas',
-        uploadedBy: 'Google Drive GAS',
-        createdAt: f.getDateCreated().toISOString()
-      });
+    // Stream file media langsung via pemilik Drive agar perangkat lain selalu bisa membuka tanpa login Gmail
+    if (action === 'file' && params.fileId) {
+      try {
+        const f = DriveApp.getFileById(params.fileId);
+        const blob = f.getBlob();
+        return jsonResponse({
+          ok: true,
+          id: f.getId(),
+          name: f.getName(),
+          mimeType: blob.getContentType() || f.getMimeType(),
+          base64Data: Utilities.base64Encode(blob.getBytes())
+        });
+      } catch (err) {
+        return jsonResponse({ ok: false, error: 'File tidak ditemukan: ' + err });
+      }
     }
-    return jsonResponse({ ok: true, folderId: folder.getId(), files: items });
-  }
 
-  return jsonResponse({ ok: true, message: 'CBT GAS Drive WebApp Active' });
+    const folder = getTargetFolder(params.folderId);
+
+    if (action === 'list') {
+      const files = folder.getFiles();
+      const items = [];
+      while (files.hasNext()) {
+        const f = files.next();
+        const mime = f.getMimeType();
+        let mediaKind = 'document';
+        if (mime.indexOf('image/') === 0) mediaKind = 'image';
+        else if (mime.indexOf('video/') === 0) mediaKind = 'video';
+        else if (mime.indexOf('spreadsheet') !== -1 || mime.indexOf('csv') !== -1) mediaKind = 'spreadsheet';
+
+        items.push({
+          id: 'gas-' + f.getId(),
+          driveFileId: f.getId(),
+          name: f.getName(),
+          mimeType: mime,
+          mediaKind: mediaKind,
+          sizeBytes: f.getSize(),
+          url: mime.indexOf('image/') === 0
+            ? 'https://lh3.googleusercontent.com/d/' + f.getId()
+            : 'https://drive.google.com/uc?export=download&id=' + f.getId(),
+          source: 'google_drive_gas',
+          uploadedBy: 'Google Drive GAS',
+          createdAt: f.getDateCreated().toISOString()
+        });
+      }
+      return jsonResponse({ ok: true, folderId: folder.getId(), files: items });
+    }
+
+    return jsonResponse({ ok: true, message: 'CBT GAS Drive WebApp Active' });
+  } catch (err) {
+    return jsonResponse({ ok: false, error: err && err.message ? err.message : String(err) });
+  }
 }
 
 function doPost(e) {
-  const body = JSON.parse(e.postData.contents || '{}');
-  if (!isAuthorized(body.secret)) {
-    return jsonResponse({ ok: false, error: 'Unauthorized secret' });
-  }
+  try {
+    const rawContents = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
+    const body = JSON.parse(rawContents);
+    if (!isAuthorized(body.secret)) {
+      return jsonResponse({ ok: false, error: 'Unauthorized secret' });
+    }
 
-  const folder = getTargetFolder(body.folderId);
+    const folder = getTargetFolder(body.folderId);
 
-  if (body.action === 'uploadMedia') {
-    const bytes = Utilities.base64Decode(body.base64Data);
-    const blob = Utilities.newBlob(bytes, body.mimeType, body.fileName);
-    const file = folder.createFile(blob);
-    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    if (body.action === 'uploadMedia') {
+      const bytes = Utilities.base64Decode(body.base64Data);
+      const blob = Utilities.newBlob(bytes, body.mimeType, body.fileName);
+      const file = folder.createFile(blob);
+      try {
+        file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+      } catch (_sharingErr) {
+        // Tetap berhasil karena CBT membaca file melalui proxy pemilik Drive (action=file)
+      }
 
-    const isImage = (body.mimeType || '').indexOf('image/') === 0;
-    const directUrl = isImage
-      ? 'https://lh3.googleusercontent.com/d/' + file.getId()
-      : 'https://drive.google.com/uc?export=download&id=' + file.getId();
+      const isImage = (body.mimeType || '').indexOf('image/') === 0;
+      const directUrl = isImage
+        ? 'https://lh3.googleusercontent.com/d/' + file.getId()
+        : 'https://drive.google.com/uc?export=download&id=' + file.getId();
 
-    return jsonResponse({
-      ok: true,
-      file: {
-        id: 'gas-' + file.getId(),
+      return jsonResponse({
+        ok: true,
+        file: {
+          id: 'gas-' + file.getId(),
+          driveFileId: file.getId(),
+          name: file.getName(),
+          mimeType: file.getMimeType(),
+          mediaKind: isImage ? 'image' : 'video',
+          sizeBytes: file.getSize(),
+          url: directUrl,
+          source: 'google_drive_gas',
+          uploadedBy: body.uploadedBy || 'Guru/Proktor',
+          createdAt: new Date().toISOString()
+        }
+      });
+    }
+
+    if (body.action === 'backupScoresCsv') {
+      const fileName = body.fileName || ('Rekap_Nilai_CBT_' + new Date().toISOString().slice(0, 10) + '.csv');
+      const blob = Utilities.newBlob(body.csvContent, 'text/csv', fileName);
+      const file = folder.createFile(blob);
+      return jsonResponse({
+        ok: true,
         driveFileId: file.getId(),
         name: file.getName(),
-        mimeType: file.getMimeType(),
-        mediaKind: isImage ? 'image' : 'video',
-        sizeBytes: file.getSize(),
-        url: directUrl,
-        source: 'google_drive_gas',
-        uploadedBy: body.uploadedBy || 'Guru/Proktor',
-        createdAt: new Date().toISOString()
-      }
-    });
-  }
+        url: file.getUrl()
+      });
+    }
 
-  if (body.action === 'backupScoresCsv') {
-    const fileName = body.fileName || ('Rekap_Nilai_CBT_' + new Date().toISOString().slice(0, 10) + '.csv');
-    const blob = Utilities.newBlob(body.csvContent, 'text/csv', fileName);
-    const file = folder.createFile(blob);
-    return jsonResponse({
-      ok: true,
-      driveFileId: file.getId(),
-      name: file.getName(),
-      url: file.getUrl()
-    });
-  }
+    if (body.action === 'deleteFile' && body.driveFileId) {
+      DriveApp.getFileById(body.driveFileId).setTrashed(true);
+      return jsonResponse({ ok: true });
+    }
 
-  if (body.action === 'deleteFile' && body.driveFileId) {
-    DriveApp.getFileById(body.driveFileId).setTrashed(true);
-    return jsonResponse({ ok: true });
+    return jsonResponse({ ok: false, error: 'Unknown action' });
+  } catch (err) {
+    return jsonResponse({ ok: false, error: err && err.message ? err.message : String(err) });
   }
-
-  return jsonResponse({ ok: false, error: 'Unknown action' });
 }
 `;
 

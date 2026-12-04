@@ -89,6 +89,7 @@ export const QuestionImportModal: React.FC<QuestionImportModalProps> = ({
   const [summary, setSummary] = useState<ParseSummary | null>(null);
   const [embeddedImagesCount, setEmbeddedImagesCount] = useState(0);
   const [uploadedAssets, setUploadedAssets] = useState<DriveAsset[]>([]);
+  const [gasSyncWarning, setGasSyncWarning] = useState<string | null>(null);
   const [importMode, setImportMode] = useState<'append' | 'replace'>('append');
   const [showPasteTableBuilder, setShowPasteTableBuilder] = useState(false);
   const [pasteTableNotice, setPasteTableNotice] = useState<string | null>(null);
@@ -148,6 +149,7 @@ Kunci: C`;
       summary: ParseSummary;
     };
     uploadedAssets?: DriveAsset[];
+    gasSyncWarning?: string;
   }) => {
     const resObj = data.result;
     if (!resObj || resObj.questions.length === 0) {
@@ -156,6 +158,7 @@ Kunci: C`;
       );
       setDrafts([]);
       setSummary(null);
+      setGasSyncWarning(null);
       return;
     }
     setImportFormat(resObj.format);
@@ -163,6 +166,7 @@ Kunci: C`;
     setSummary(resObj.summary);
     setEmbeddedImagesCount(resObj.embeddedImagesCount || 0);
     setUploadedAssets(data.uploadedAssets || []);
+    setGasSyncWarning(data.gasSyncWarning || null);
     const initialSel: Record<string, boolean> = {};
     resObj.questions.forEach((q) => {
       initialSel[q.tempId] = true;
@@ -532,10 +536,16 @@ Kunci: C`;
                       ? ` · ${embeddedImagesCount} gambar otomatis diunggah (${
                           uploadedAssets.filter((a) => a.source === 'google_drive_gas').length > 0
                             ? 'Tersinkron Google Drive'
-                            : 'Galeri Server Siap Drive'
+                            : 'Sementara Lokal - Belum Sinkron Drive'
                         })`
                       : ''}
                   </p>
+                  {gasSyncWarning && (
+                    <p className="text-[11px] text-amber-900 bg-amber-50 border border-amber-300 rounded-md px-2.5 py-1.5 mt-2">
+                      Gambar dokumen belum tersinkron ke Google Drive (tidak tampil di perangkat lain):{' '}
+                      {gasSyncWarning}
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">

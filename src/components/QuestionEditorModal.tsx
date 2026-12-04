@@ -130,6 +130,7 @@ export const QuestionEditorModal: React.FC<QuestionEditorModalProps> = ({
   const [dragOverMain, setDragOverMain] = useState(false);
   const [pickerKind, setPickerKind] = useState<'image' | 'video' | null>(null);
   const [uploadStatusNote, setUploadStatusNote] = useState<string | null>(null);
+  const [uploadStatusType, setUploadStatusType] = useState<'success' | 'warning'>('success');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -180,10 +181,13 @@ export const QuestionEditorModal: React.FC<QuestionEditorModalProps> = ({
         );
       }
 
+      setUploadStatusType(data.gasSynced ? 'success' : 'warning');
       setUploadStatusNote(
         data.gasSynced
           ? 'Gambar tersimpan di Google Drive & dapat diakses semua perangkat tanpa login Gmail.'
-          : 'Gambar tersimpan sementara di server. Hubungkan URL WebApp GAS di menu Supabase & GAS lalu sinkronkan ke Google Drive agar tampil di semua perangkat.'
+          : data.gasError
+            ? `Gambar tersimpan sementara di server (belum sinkron ke semua perangkat): ${data.gasError}`
+            : 'Gambar tersimpan sementara di server. Hubungkan URL WebApp GAS di menu Supabase & GAS lalu sinkronkan ke Google Drive agar tampil di semua perangkat.'
       );
     } catch {
       setError('Gagal membaca atau mengunggah file media.');
@@ -537,7 +541,13 @@ export const QuestionEditorModal: React.FC<QuestionEditorModalProps> = ({
               )}
 
               {uploadStatusNote && (
-                <p className="text-[11px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-2.5 py-1.5">
+                <p
+                  className={`text-[11px] font-medium rounded-md px-2.5 py-1.5 border ${
+                    uploadStatusType === 'warning'
+                      ? 'text-amber-950 bg-amber-50 border-amber-300'
+                      : 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                  }`}
+                >
                   {uploadStatusNote}
                 </p>
               )}

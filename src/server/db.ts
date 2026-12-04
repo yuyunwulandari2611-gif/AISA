@@ -273,14 +273,25 @@ export async function getGasConfig(options?: { forceFresh?: boolean }): Promise<
   const envFolder = (process.env.GAS_DRIVE_FOLDER_ID || '').trim();
   const envSecret = (process.env.GAS_API_SECRET || '').trim();
 
+  // Only serve cached config when it actually has a configured webappUrl.
+  // Never cache an empty config so other containers / teacher accounts
+  // immediately pick up GAS settings once Admin saves them to Supabase.
   let stored: GasConfig | null =
-    !options?.forceFresh && cachedGasConfig && isCacheFresh(cachedGasConfigAt, SETTINGS_CACHE_TTL_MS)
+    !options?.forceFresh &&
+    cachedGasConfig &&
+    Boolean(cachedGasConfig.webappUrl) &&
+    isCacheFresh(cachedGasConfigAt, SETTINGS_CACHE_TTL_MS)
       ? cachedGasConfig
       : null;
 
   if (!stored) {
     const local = ensureLocalStore();
-    stored = local.gasConfig || null;
+    const localStored: GasConfig = local.gasConfig || {
+      webappUrl: '',
+      folderId: '',
+      secret: '',
+    };
+    stored = localStored;
 
     const sb = getSupabase();
     if (sb) {
@@ -292,9 +303,9 @@ export async function getGasConfig(options?: { forceFresh?: boolean }): Promise<
           .maybeSingle();
         if (!error && data) {
           stored = {
-            webappUrl: String(data.gas_webapp_url || '').trim(),
-            folderId: String(data.gas_folder_id || '').trim(),
-            secret: String(data.gas_api_secret || '').trim(),
+            webappUrl: String(data.gas_webapp_url || '').trim() || localStored.webappUrl,
+            folderId: String(data.gas_folder_id || '').trim() || localStored.folderId,
+            secret: String(data.gas_api_secret || '').trim() || localStored.secret,
           };
         }
       } catch {
@@ -302,8 +313,13 @@ export async function getGasConfig(options?: { forceFresh?: boolean }): Promise<
       }
     }
 
-    cachedGasConfig = stored || { webappUrl: '', folderId: '', secret: '' };
-    cachedGasConfigAt = Date.now();
+    if (stored.webappUrl) {
+      cachedGasConfig = stored;
+      cachedGasConfigAt = Date.now();
+    } else {
+      cachedGasConfig = null;
+      cachedGasConfigAt = 0;
+    }
   }
 
   const hasPanelUrl = Boolean(stored?.webappUrl);
@@ -366,8 +382,13 @@ export async function saveGasConfig(params: {
 
   local.gasConfig = nextStored;
   saveLocalStore(local);
-  cachedGasConfig = nextStored;
-  cachedGasConfigAt = Date.now();
+  if (nextStored.webappUrl) {
+    cachedGasConfig = nextStored;
+    cachedGasConfigAt = Date.now();
+  } else {
+    cachedGasConfig = null;
+    cachedGasConfigAt = 0;
+  }
 
   let savedToSupabase = false;
   let warning: string | undefined;

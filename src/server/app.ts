@@ -541,6 +541,20 @@ async function fetchDriveFileBuffer(
   return null;
 }
 
+function formatGasFailureMessage(rawError?: string | null): string {
+  const err = (rawError || '').trim();
+  if (!err) {
+    return 'Google Apps Script gagal merespons. Periksa URL /exec dan status deployment WebApp GAS.';
+  }
+  if (err === 'Unauthorized secret') {
+    return 'GAS API Secret tidak cocok dengan SHARED_SECRET pada skrip Code.gs.';
+  }
+  if (/permission|access|folder|getfolderbyid|no item with the given id/i.test(err)) {
+    return `Folder Google Drive tidak dapat diakses akun pemilik GAS (${err}). Pastikan Folder ID milik akun pemilik atau sudah dibagikan akses Editor.`;
+  }
+  return err;
+}
+
 async function uploadBufferToGasDrive(params: {
   fileName: string;
   mimeType: string;
@@ -554,12 +568,46 @@ async function uploadBufferToGasDrive(params: {
   driveFileId?: string;
   driveUrl?: string;
   proxyUrl?: string;
+  gasError?: string;
 }> {
-  const gasCfg = await getGasConfig();
+  const gasCfg = await getGasConfig({ forceFresh: true });
   const gasUrl = gasCfg.webappUrl;
   const gasSecret = gasCfg.secret;
-  if (!gasUrl || !isSafeHttpsUrl(gasUrl)) {
-    return { gasConfigured: Boolean(gasUrl), gasSynced: false, gasFile: null };
+  if (!gasUrl) {
+    return {
+      gasConfigured: false,
+      gasSynced: false,
+      gasFile: null,
+      gasError:
+        'URL WebApp Google Apps Script belum disetel di menu Admin -> Supabase & GAS.',
+    };
+  }
+  if (!isSafeHttpsUrl(gasUrl)) {
+    return {
+      gasConfigured: true,
+      gasSynced: false,
+      gasFile: null,
+      gasError: 'URL WebApp Google Apps Script harus berupa alamat https:// yang valid.',
+    };
+  }
+  try {
+    const parsedGasUrl = new URL(gasUrl);
+    if (parsedGasUrl.pathname.endsWith('/dev')) {
+      return {
+        gasConfigured: true,
+        gasSynced: false,
+        gasFile: null,
+        gasError:
+          'URL WebApp berakhiran /dev hanya aktif untuk pemilik di browser sendiri. Ganti dengan URL Deploy produksi berakhiran /exec di menu Admin -> Supabase & GAS.',
+      };
+    }
+  } catch {
+    return {
+      gasConfigured: true,
+      gasSynced: false,
+      gasFile: null,
+      gasError: 'Format URL WebApp Google Apps Script tidak valid.',
+    };
   }
 
   try {
@@ -576,30 +624,63 @@ async function uploadBufferToGasDrive(params: {
         uploadedBy: params.uploadedBy || 'Guru/Admin',
       }),
     });
-    if (gasRes.ok) {
-      const json = await safeParseJson<{ ok?: boolean; file?: DriveAsset }>(gasRes);
-      if (json?.ok && json.file) {
-        const driveFileId =
-          json.file.driveFileId || extractGoogleDriveFileId(json.file.url || '') || undefined;
-        const driveUrl = json.file.url || undefined;
-        const proxyUrl = driveFileId ? toProxyDriveUrl(driveFileId) : driveUrl;
-        if (driveFileId && params.buffer) {
-          writeDriveCache(driveFileId, params.buffer, params.mimeType);
-        }
-        return {
-          gasConfigured: true,
-          gasSynced: true,
-          gasFile: json.file,
-          driveFileId,
-          driveUrl,
-          proxyUrl,
-        };
-      }
+    if (!gasRes.ok) {
+      return {
+        gasConfigured: true,
+        gasSynced: false,
+        gasFile: null,
+        gasError: `Server GAS mengembalikan HTTP ${gasRes.status}. Pastikan WebApp di-deploy dengan "Execute as: Me" dan "Who has access: Anyone".`,
+      };
     }
+    const json = await safeParseJson<{
+      ok?: boolean;
+      file?: DriveAsset;
+      error?: string;
+    }>(gasRes);
+    if (!json) {
+      return {
+        gasConfigured: true,
+        gasSynced: false,
+        gasFile: null,
+        gasError:
+          'Respons GAS bukan JSON (kemungkinan dialihkan ke layar login Google). Pastikan URL berakhiran /exec serta Deploy GAS diatur "Execute as: Me" dan "Who has access: Anyone".',
+      };
+    }
+    if (json.ok && json.file) {
+      const driveFileId =
+        json.file.driveFileId || extractGoogleDriveFileId(json.file.url || '') || undefined;
+      const driveUrl = json.file.url || undefined;
+      const proxyUrl = driveFileId ? toProxyDriveUrl(driveFileId) : driveUrl;
+      if (driveFileId && params.buffer) {
+        writeDriveCache(driveFileId, params.buffer, params.mimeType);
+      }
+      return {
+        gasConfigured: true,
+        gasSynced: true,
+        gasFile: json.file,
+        driveFileId,
+        driveUrl,
+        proxyUrl,
+      };
+    }
+    return {
+      gasConfigured: true,
+      gasSynced: false,
+      gasFile: null,
+      gasError: formatGasFailureMessage(json.error),
+    };
   } catch (gasErr) {
     console.warn('GAS upload fallback to local:', gasErr);
+    return {
+      gasConfigured: true,
+      gasSynced: false,
+      gasFile: null,
+      gasError:
+        gasErr instanceof Error
+          ? `Gagal menghubungi WebApp GAS: ${gasErr.message}`
+          : 'Gagal menghubungi WebApp Google Apps Script.',
+    };
   }
-  return { gasConfigured: true, gasSynced: false, gasFile: null };
 }
 
 async function uploadMediaToDriveAndLocal(params: {
@@ -612,6 +693,7 @@ async function uploadMediaToDriveAndLocal(params: {
   asset: DriveAsset;
   gasSynced: boolean;
   gasConfigured: boolean;
+  gasError?: string;
 }> {
   const cleanBase64 = (
     params.base64Data.includes(',') ? params.base64Data.split(',')[1] : params.base64Data
@@ -671,6 +753,7 @@ async function uploadMediaToDriveAndLocal(params: {
     asset,
     gasSynced: gasUpload.gasSynced,
     gasConfigured: gasUpload.gasConfigured,
+    gasError: gasUpload.gasError,
   };
 }
 
@@ -1148,15 +1231,23 @@ export function createApiApp(): express.Express {
       const trimmedUrl = typeof webappUrl === 'string' ? webappUrl.trim() : undefined;
       if (trimmedUrl) {
         let validHttps = false;
+        let isDevUrl = false;
         try {
           const parsed = new URL(trimmedUrl);
           validHttps = parsed.protocol === 'https:';
+          isDevUrl = parsed.pathname.endsWith('/dev');
         } catch {
           validHttps = false;
         }
         if (!validHttps) {
           return res.status(400).json({
             error: 'URL WebApp Google Apps Script harus berupa alamat https:// yang valid (biasanya berakhiran /exec).',
+          });
+        }
+        if (isDevUrl) {
+          return res.status(400).json({
+            error:
+              'URL WebApp berakhiran /dev adalah URL uji coba pribadi dan tidak dapat dipakai oleh akun/perangkat lain. Gunakan URL Deploy produksi yang berakhiran /exec.',
           });
         }
       }
@@ -1228,6 +1319,18 @@ export function createApiApp(): express.Express {
           folderId: cfg.folderId || null,
           fileCount: null,
           error: 'URL WebApp GAS wajib menggunakan protokol https://.',
+        };
+      }
+      if (url.pathname.endsWith('/dev')) {
+        return {
+          configured: true,
+          reachable: false,
+          latencyMs: Date.now() - started,
+          webappUrl: gasUrl,
+          folderId: cfg.folderId || null,
+          fileCount: null,
+          error:
+            'URL GAS berakhiran /dev hanya aktif di browser pemilik dan akan gagal di akun/perangkat lain. Ganti dengan URL Deploy produksi berakhiran /exec.',
         };
       }
       url.searchParams.set('action', 'list');
@@ -2037,6 +2140,7 @@ export function createApiApp(): express.Express {
         const cleanBase64 = base64Data.includes(',') ? base64Data.split(',')[1] : base64Data;
         const buffer = Buffer.from(cleanBase64, 'base64');
 
+        const embeddedGasErrors: string[] = [];
         const result = await parseQuestionsDocument({
           fileName,
           buffer,
@@ -2050,19 +2154,27 @@ export function createApiApp(): express.Express {
                   ? 'gif'
                   : 'jpg';
             const imgName = `docx_img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.${ext}`;
-            const { asset } = await uploadMediaToDriveAndLocal({
+            const { asset, gasSynced, gasError } = await uploadMediaToDriveAndLocal({
               fileName: imgName,
               mimeType,
               base64Data: imgBase64,
               uploadedBy: req.authUser!.name,
               idPrefix: 'drv-imp',
             });
+            if (!gasSynced && gasError && !embeddedGasErrors.includes(gasError)) {
+              embeddedGasErrors.push(gasError);
+            }
             uploadedAssets.push(asset);
             return asset.url;
           },
         });
 
-        return res.json({ result, uploadedAssets });
+        return res.json({
+          result,
+          uploadedAssets,
+          gasSyncWarning:
+            embeddedGasErrors.length > 0 ? embeddedGasErrors[0] : undefined,
+        });
       } catch (err) {
         console.error('Parse document error:', err);
         return res.status(500).json({
@@ -2870,7 +2982,7 @@ export function createApiApp(): express.Express {
     try {
       const forceFresh = req.query.fresh === '1';
       const db = await loadDb({ forceFresh: true });
-      const gasCfg = await getGasConfig();
+      const gasCfg = await getGasConfig({ forceFresh });
       const gasUrl = gasCfg.webappUrl;
       const gasSecret = gasCfg.secret;
 
@@ -2962,14 +3074,14 @@ export function createApiApp(): express.Express {
         return res.status(400).json({ error: 'File tidak lengkap untuk diunggah.' });
       }
 
-      const { asset, gasSynced, gasConfigured } = await uploadMediaToDriveAndLocal({
+      const { asset, gasSynced, gasConfigured, gasError } = await uploadMediaToDriveAndLocal({
         fileName,
         mimeType,
         base64Data,
         uploadedBy: req.authUser!.name || 'Guru/Admin',
       });
 
-      res.json({ asset, gasSynced, gasConfigured });
+      res.json({ asset, gasSynced, gasConfigured, gasError });
     } catch (err) {
       console.error('Upload media error:', err);
       res.status(500).json({ error: 'Gagal mengunggah media.' });
@@ -2978,7 +3090,7 @@ export function createApiApp(): express.Express {
 
   app.post('/api/drive/sync-all', requireRoles('admin', 'guru'), async (req: AuthedRequest, res) => {
     try {
-      const gasCfg = await getGasConfig();
+      const gasCfg = await getGasConfig({ forceFresh: true });
       const gasUrl = gasCfg.webappUrl;
       if (!gasUrl || !isSafeHttpsUrl(gasUrl)) {
         return res.status(400).json({
@@ -2989,6 +3101,7 @@ export function createApiApp(): express.Express {
 
       const db = await loadDb({ forceFresh: true });
       let syncedCount = 0;
+      let firstGasError: string | undefined;
       const migratedUrlMap = new Map<string, string>();
       const actorName = req.authUser?.name || 'Sync Google Drive';
 
@@ -3030,6 +3143,8 @@ export function createApiApp(): express.Express {
               source: 'google_drive_gas',
             });
             syncedCount += 1;
+          } else if (!firstGasError && gasUpload.gasError) {
+            firstGasError = gasUpload.gasError;
           }
         } else if (existingDriveId) {
           const proxyUrl = toProxyDriveUrl(existingDriveId);
@@ -3118,6 +3233,7 @@ export function createApiApp(): express.Express {
         ok: true,
         syncedCount,
         migratedQuestionsCount: updatedQuestions.length,
+        warning: firstGasError,
       });
     } catch (err) {
       console.error('Sync all drive error:', err);

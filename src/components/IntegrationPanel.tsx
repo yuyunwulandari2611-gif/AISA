@@ -46,7 +46,10 @@ export const DriveMediaManager: React.FC<DriveManagerProps> = ({
   const [deleting, setDeleting] = useState(false);
 
   const [syncingAll, setSyncingAll] = useState(false);
-  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<{
+    type: 'success' | 'warning' | 'error';
+    text: string;
+  } | null>(null);
 
   const pendingLocalCount = assets.filter((a) => a.url.startsWith('/uploads/')).length;
 
@@ -73,9 +76,22 @@ export const DriveMediaManager: React.FC<DriveManagerProps> = ({
       if (res.ok) {
         setSyncNotice(
           json.gasSynced
-            ? `Berkas "${file.name}" tersimpan di Google Drive pemilik dan dapat diakses semua perangkat tanpa login Gmail.`
-            : `Berkas "${file.name}" tersimpan sementara di server. Hubungkan WebApp GAS di menu Supabase & GAS lalu klik Sinkron ke Google Drive.`
+            ? {
+                type: 'success',
+                text: `Berkas "${file.name}" tersimpan di Google Drive pemilik dan dapat diakses semua perangkat tanpa login Gmail.`,
+              }
+            : {
+                type: 'warning',
+                text: json.gasError
+                  ? `Berkas "${file.name}" hanya tersimpan lokal (belum sinkron ke perangkat lain): ${json.gasError}`
+                  : `Berkas "${file.name}" tersimpan sementara di server. Hubungkan WebApp GAS di menu Supabase & GAS lalu klik Sinkron ke Google Drive.`,
+              }
         );
+      } else {
+        setSyncNotice({
+          type: 'error',
+          text: json.error || `Gagal mengunggah berkas "${file.name}".`,
+        });
       }
       await onRefresh();
     } finally {
@@ -97,16 +113,29 @@ export const DriveMediaManager: React.FC<DriveManagerProps> = ({
       const res = await authFetch('/api/drive/sync-all', { method: 'POST' });
       const data = await res.json();
       if (!res.ok) {
-        setSyncNotice(data.error || 'Gagal menyinkronkan ke Google Drive.');
+        setSyncNotice({
+          type: 'error',
+          text: data.error || 'Gagal menyinkronkan ke Google Drive.',
+        });
         return;
       }
       const qMsg =
         data.migratedQuestionsCount > 0
           ? ` dan ${data.migratedQuestionsCount} butir soal diperbarui URL gambarnya.`
           : '.';
-      setSyncNotice(
-        `${data.syncedCount} berkas media berhasil disinkronkan ke Google Drive${qMsg}`
-      );
+      if (data.warning && data.syncedCount === 0) {
+        setSyncNotice({
+          type: 'warning',
+          text: `Sinkronisasi gagal: ${data.warning}`,
+        });
+      } else {
+        setSyncNotice({
+          type: data.warning ? 'warning' : 'success',
+          text: `${data.syncedCount} berkas media berhasil disinkronkan ke Google Drive${qMsg}${
+            data.warning ? ` (Catatan: ${data.warning})` : ''
+          }`,
+        });
+      }
       await onRefresh();
     } finally {
       setSyncingAll(false);
@@ -184,8 +213,16 @@ export const DriveMediaManager: React.FC<DriveManagerProps> = ({
       </div>
 
       {syncNotice && (
-        <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs">
-          {syncNotice}
+        <div
+          className={`p-3 rounded-lg border text-xs ${
+            syncNotice.type === 'warning'
+              ? 'bg-amber-50 border-amber-300 text-amber-950'
+              : syncNotice.type === 'error'
+                ? 'bg-red-50 border-red-200 text-red-900'
+                : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+          }`}
+        >
+          {syncNotice.text}
         </div>
       )}
 
@@ -807,6 +844,25 @@ export const IntegrationConfigPanel: React.FC<IntegrationConfigPanelProps> = ({
                   className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-700/20 focus:border-emerald-700"
                 />
               </div>
+            </div>
+
+            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-700 leading-relaxed space-y-1">
+              <p className="font-semibold text-slate-900">
+                Agar gambar dari semua akun guru langsung sinkron ke semua perangkat:
+              </p>
+              <ul className="list-disc list-inside space-y-0.5">
+                <li>
+                  Saat Deploy di Google Apps Script, pilih{' '}
+                  <span className="font-semibold">Execute as: Me</span> (akun Drive pemilik) dan{' '}
+                  <span className="font-semibold">Who has access: Anyone</span>, lalu salin URL{' '}
+                  <code className="font-mono">/exec</code> (bukan <code className="font-mono">/dev</code>).
+                </li>
+                <li>
+                  Jika mengisi <span className="font-semibold">Folder ID</span> dari akun Google
+                  lain, bagikan folder Drive tersebut dengan izin{' '}
+                  <span className="font-semibold">Editor</span> ke akun pemilik Google Apps Script.
+                </li>
+              </ul>
             </div>
           </div>
 

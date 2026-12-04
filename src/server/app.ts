@@ -2300,6 +2300,44 @@ export function createApiApp(): express.Express {
     }
   });
 
+  app.delete(
+    '/api/assessments/:assessmentId/questions',
+    requireRoles('guru'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const actorId = req.authUser!.id;
+        const assessmentId = String(req.params.assessmentId || '').trim();
+        if (!assessmentId) {
+          return res.status(400).json({ error: 'ID asesmen tidak valid.' });
+        }
+
+        const db = await loadDb({ forceFresh: true });
+        const targetAsm = db.assessments.find((a) => a.id === assessmentId);
+        if (!targetAsm) {
+          return res.status(404).json({ error: 'Jadwal asesmen tidak ditemukan.' });
+        }
+        if (!targetAsm.assignedTeacherId || targetAsm.assignedTeacherId !== actorId) {
+          return res.status(403).json({
+            error:
+              'Akses ditolak: Anda hanya dapat menghapus semua soal pada jadwal penugasan Anda sendiri.',
+          });
+        }
+
+        const deletedCount = db.questions.filter((q) => q.assessmentId === assessmentId).length;
+        if (deletedCount > 0) {
+          await deleteQuestionsByAssessmentId(assessmentId);
+        }
+        const regradedCount =
+          deletedCount > 0 ? await regradeSubmissionsForAssessment(assessmentId) : 0;
+
+        res.json({ ok: true, deletedCount, regradedCount });
+      } catch (err) {
+        console.error('Delete all questions error:', err);
+        res.status(500).json({ error: 'Gagal menghapus semua butir soal.' });
+      }
+    }
+  );
+
   // Manual recalculation trigger for an assessment (or all accessible assessments)
   app.post(
     '/api/submissions/regrade',

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   BookOpen,
+  ChevronDown,
   Database,
   Download,
   Edit3,
@@ -155,6 +156,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [confirmDeleteQuestion, setConfirmDeleteQuestion] = useState<Question | null>(null);
   const [confirmDeleteAllQuestions, setConfirmDeleteAllQuestions] = useState<Assessment | null>(null);
   const [deletingAllQuestions, setDeletingAllQuestions] = useState(false);
+  const [exportMenuScope, setExportMenuScope] = useState<'header' | 'selected' | null>(null);
+  const [downloadingExportScope, setDownloadingExportScope] = useState<string | null>(null);
+  const [questionBankFeedback, setQuestionBankFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const headerExportMenuRef = useRef<HTMLDivElement | null>(null);
+  const selectedExportMenuRef = useRef<HTMLDivElement | null>(null);
   const [previewData, setPreviewData] = useState<{
     assessment: Assessment;
     questions: Question[];
@@ -274,6 +283,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       .then((r) => (r.ok ? r.json() : { questions: [] }))
       .then((d) => setAsmQuestions(d.questions || []));
   }, [selectedAsmForQuestions, user.id, user.role]);
+
+  useEffect(() => {
+    if (!exportMenuScope) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        headerExportMenuRef.current?.contains(target) ||
+        selectedExportMenuRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setExportMenuScope(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setExportMenuScope(null);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [exportMenuScope]);
 
   const handleOpenPreviewForAssessment = async (
     asm: EnrichedAssessment,
@@ -777,6 +809,80 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         questions: nextQuestions,
         initialIndex: targetIdx,
       });
+    }
+  };
+
+  const handleDownloadQuestions = async (
+    targetAssessmentId: string,
+    format: 'xlsx' | 'doc' | 'txt' | 'csv' | 'json'
+  ) => {
+    setExportMenuScope(null);
+    setDownloadingExportScope(targetAssessmentId);
+    setQuestionBankFeedback(null);
+    if (targetAssessmentId === 'all') {
+      setAssessmentStatusFeedback(null);
+    }
+    try {
+      const res = await authFetch(
+        `/api/assessments/${encodeURIComponent(targetAssessmentId)}/questions/export?format=${format}`
+      );
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        const errMsg = errJson.error || 'Gagal mengunduh berkas soal.';
+        if (targetAssessmentId === 'all') {
+          setAssessmentStatusFeedback({ type: 'error', text: errMsg });
+        } else {
+          setQuestionBankFeedback({ type: 'error', text: errMsg });
+        }
+        return;
+      }
+
+      const blob = await res.blob();
+      const disposition = res.headers.get('Content-Disposition') || '';
+      const rawMatch = disposition.match(/filename="?([^";\r\n]+)"?/i)?.[1];
+      const safeFileName = (rawMatch || `Bank_Soal_${targetAssessmentId}.${format}`).replace(
+        /[/\\]/g,
+        '_'
+      );
+
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = safeFileName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+      const formatLabel =
+        format === 'xlsx'
+          ? 'Excel (.xlsx)'
+          : format === 'doc'
+            ? 'Word (.doc)'
+            : format === 'txt'
+              ? 'Teks (.txt)'
+              : format === 'csv'
+                ? 'CSV (.csv)'
+                : 'JSON (.json)';
+      const successMsg =
+        targetAssessmentId === 'all'
+          ? `Semua soal yang telah diupload berhasil diunduh dalam format ${formatLabel} (${safeFileName}).`
+          : `Seluruh soal pada paket asesmen ini berhasil diunduh dalam format ${formatLabel} (${safeFileName}).`;
+
+      if (targetAssessmentId === 'all') {
+        setAssessmentStatusFeedback({ type: 'success', text: successMsg });
+      } else {
+        setQuestionBankFeedback({ type: 'success', text: successMsg });
+      }
+    } catch {
+      const netErr = 'Terjadi gangguan jaringan saat mengunduh soal.';
+      if (targetAssessmentId === 'all') {
+        setAssessmentStatusFeedback({ type: 'error', text: netErr });
+      } else {
+        setQuestionBankFeedback({ type: 'error', text: netErr });
+      }
+    } finally {
+      setDownloadingExportScope(null);
     }
   };
 
@@ -1461,20 +1567,99 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       : 'Guru Pengampu menyusun dan menyunting butir soal (PG, PGK MCMA, PGK Kategori, Isian Singkat, Uraian, Gambar & Video) khusus pada jadwal yang ditugaskan oleh Admin.'}
                   </p>
                 </div>
-                {isAdmin && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAssessmentError(null);
-                      setEditingAssessment(null);
-                      setShowAssessmentModal(true);
-                    }}
-                    className="px-4 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>Buat Jadwal &amp; Penugasan</span>
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {assessments.reduce((sum, a) => sum + Number(a.questionCount || 0), 0) > 0 && (
+                    <div ref={headerExportMenuRef} className="relative">
+                      <button
+                        type="button"
+                        disabled={downloadingExportScope === 'all'}
+                        onClick={() =>
+                          setExportMenuScope((prev) => (prev === 'header' ? null : 'header'))
+                        }
+                        className="px-4 py-2.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap cursor-pointer disabled:opacity-60"
+                      >
+                        <Download className="w-4 h-4 text-emerald-700" />
+                        <span>
+                          {downloadingExportScope === 'all'
+                            ? 'Menyiapkan Unduhan...'
+                            : `Unduh Semua Soal (${assessments.reduce((sum, a) => sum + Number(a.questionCount || 0), 0)})`}
+                        </span>
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                      </button>
+
+                      {exportMenuScope === 'header' && (
+                        <div className="absolute right-0 mt-1.5 w-72 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 z-30">
+                          <div className="px-3 py-1.5 border-b border-slate-100">
+                            <p className="text-[11px] font-bold text-slate-900">
+                              Unduh Semua Soal Terupload
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              {isGuru
+                                ? 'Mencakup seluruh soal pada jadwal penugasan Anda'
+                                : 'Mencakup seluruh soal dari semua mapel & kelas'}
+                            </p>
+                          </div>
+                          {(
+                            [
+                              {
+                                format: 'xlsx',
+                                label: 'Excel (.xlsx)',
+                                desc: 'Lengkap per kolom & dapat di-import ulang',
+                              },
+                              {
+                                format: 'doc',
+                                label: 'Word / Dokumen Cetak (.doc)',
+                                desc: 'Naskah soal rapi + gambar + kunci jawaban',
+                              },
+                              {
+                                format: 'txt',
+                                label: 'Teks Terstruktur (.txt)',
+                                desc: 'Format [SOAL N], siap import ulang',
+                              },
+                              {
+                                format: 'csv',
+                                label: 'CSV (.csv)',
+                                desc: 'Tabel datar UTF-8',
+                              },
+                              {
+                                format: 'json',
+                                label: 'Cadangan JSON (.json)',
+                                desc: 'Arsip lengkap struktur & metadata',
+                              },
+                            ] as const
+                          ).map((item) => (
+                            <button
+                              key={item.format}
+                              type="button"
+                              onClick={() => handleDownloadQuestions('all', item.format)}
+                              className="w-full text-left px-3 py-2 hover:bg-emerald-50 transition-colors cursor-pointer"
+                            >
+                              <div className="text-xs font-semibold text-slate-900">
+                                {item.label}
+                              </div>
+                              <div className="text-[11px] text-slate-500">{item.desc}</div>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAssessmentError(null);
+                        setEditingAssessment(null);
+                        setShowAssessmentModal(true);
+                      }}
+                      className="px-4 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-2 whitespace-nowrap cursor-pointer"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>Buat Jadwal &amp; Penugasan</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               {assessmentStatusFeedback && (
@@ -1646,20 +1831,124 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       {asmQuestions.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPreviewData({
-                              assessment: selectedAssessmentObj,
-                              questions: asmQuestions,
-                              initialIndex: 0,
-                            })
-                          }
-                          className="px-3.5 py-2 bg-emerald-50 border border-emerald-300 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                        >
-                          <Eye className="w-4 h-4 text-emerald-700" />
-                          <span>Preview Tampilan Siswa</span>
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewData({
+                                assessment: selectedAssessmentObj,
+                                questions: asmQuestions,
+                                initialIndex: 0,
+                              })
+                            }
+                            className="px-3.5 py-2 bg-emerald-50 border border-emerald-300 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                          >
+                            <Eye className="w-4 h-4 text-emerald-700" />
+                            <span>Preview Tampilan Siswa</span>
+                          </button>
+
+                          <div ref={selectedExportMenuRef} className="relative">
+                            <button
+                              type="button"
+                              disabled={downloadingExportScope === selectedAssessmentObj.id}
+                              onClick={() =>
+                                setExportMenuScope((prev) =>
+                                  prev === 'selected' ? null : 'selected'
+                                )
+                              }
+                              className="px-3.5 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60"
+                            >
+                              <Download className="w-4 h-4 text-emerald-700" />
+                              <span>
+                                {downloadingExportScope === selectedAssessmentObj.id
+                                  ? 'Mengunduh...'
+                                  : `Unduh Soal (${asmQuestions.length})`}
+                              </span>
+                              <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                            </button>
+
+                            {exportMenuScope === 'selected' && (
+                              <div className="absolute right-0 mt-1.5 w-72 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 z-30">
+                                <div className="px-3 py-1.5 border-b border-slate-100">
+                                  <p className="text-[11px] font-bold text-slate-900 truncate">
+                                    {selectedAssessmentObj.title}
+                                  </p>
+                                  <p className="text-[11px] text-slate-500">
+                                    Pilih format berkas soal ({asmQuestions.length} butir)
+                                  </p>
+                                </div>
+                                {(
+                                  [
+                                    {
+                                      format: 'xlsx',
+                                      label: 'Excel (.xlsx)',
+                                      desc: 'Lengkap per kolom & dapat di-import ulang',
+                                    },
+                                    {
+                                      format: 'doc',
+                                      label: 'Word / Dokumen Cetak (.doc)',
+                                      desc: 'Naskah soal rapi + gambar + kunci jawaban',
+                                    },
+                                    {
+                                      format: 'txt',
+                                      label: 'Teks Terstruktur (.txt)',
+                                      desc: 'Format [SOAL N], siap import ulang',
+                                    },
+                                    {
+                                      format: 'csv',
+                                      label: 'CSV (.csv)',
+                                      desc: 'Tabel datar UTF-8',
+                                    },
+                                    {
+                                      format: 'json',
+                                      label: 'Cadangan JSON (.json)',
+                                      desc: 'Arsip lengkap struktur & metadata',
+                                    },
+                                  ] as const
+                                ).map((item) => (
+                                  <button
+                                    key={item.format}
+                                    type="button"
+                                    onClick={() =>
+                                      handleDownloadQuestions(selectedAssessmentObj.id, item.format)
+                                    }
+                                    className="w-full text-left px-3 py-2 hover:bg-emerald-50 transition-colors cursor-pointer"
+                                  >
+                                    <div className="text-xs font-semibold text-slate-900">
+                                      {item.label}
+                                    </div>
+                                    <div className="text-[11px] text-slate-500">{item.desc}</div>
+                                  </button>
+                                ))}
+                                {assessments.length > 1 &&
+                                  assessments.reduce(
+                                    (sum, a) => sum + Number(a.questionCount || 0),
+                                    0
+                                  ) > asmQuestions.length && (
+                                    <div className="mt-1 pt-1 border-t border-slate-100">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDownloadQuestions('all', 'xlsx')}
+                                        className="w-full text-left px-3 py-2 hover:bg-slate-50 transition-colors cursor-pointer"
+                                      >
+                                        <div className="text-xs font-semibold text-emerald-800">
+                                          Unduh Gabungan Semua Mapel (.xlsx)
+                                        </div>
+                                        <div className="text-[11px] text-slate-500">
+                                          Total{' '}
+                                          {assessments.reduce(
+                                            (sum, a) => sum + Number(a.questionCount || 0),
+                                            0
+                                          )}{' '}
+                                          butir soal
+                                        </div>
+                                      </button>
+                                    </div>
+                                  )}
+                              </div>
+                            )}
+                          </div>
+                        </>
                       )}
                       {canGuruEditSelected && (
                         <>
@@ -1696,6 +1985,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       )}
                     </div>
                   </div>
+
+                  {questionBankFeedback && (
+                    <div
+                      className={`p-3 rounded-lg border text-xs flex items-center justify-between gap-3 ${
+                        questionBankFeedback.type === 'success'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          : 'bg-red-50 border-red-200 text-red-800'
+                      }`}
+                    >
+                      <span>{questionBankFeedback.text}</span>
+                      <button
+                        type="button"
+                        onClick={() => setQuestionBankFeedback(null)}
+                        className="font-semibold hover:underline shrink-0 cursor-pointer"
+                      >
+                        Tutup
+                      </button>
+                    </div>
+                  )}
 
                   {questionSyncFeedback && (
                     <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center justify-between gap-3">

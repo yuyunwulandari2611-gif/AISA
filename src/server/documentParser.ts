@@ -1416,3 +1416,733 @@ Kata Kunci: jujur|shiddiq, mandiri|tidak menyontek, percaya diri, berkah|amanah
 Jawaban Ideal: Mengerjakan soal secara mandiri tanpa menyontek dan tidak membuka catatan terlarang sehingga hasil nilai mencerminkan kemampuan asli serta membawa keberkahan ilmu.
 `;
 }
+
+export type QuestionExportFormat = 'xlsx' | 'doc' | 'txt' | 'csv' | 'json';
+
+export interface ExportAssessmentMeta {
+  id: string;
+  title: string;
+  subject: string;
+  gradeLevel: string;
+  category?: string;
+  token?: string;
+  durationMinutes?: number;
+  scheduledDate?: string;
+  scheduleWindow?: string;
+  assignedTeacherName?: string;
+  status?: string;
+}
+
+export interface BuildQuestionsExportOptions {
+  format: QuestionExportFormat;
+  scopeTitle: string;
+  schoolName?: string;
+  isAllScope?: boolean;
+  assessments: ExportAssessmentMeta[];
+  questions: Question[];
+  originUrl?: string;
+}
+
+export interface BuiltQuestionsExport {
+  buffer: Buffer;
+  mimeType: string;
+  extension: QuestionExportFormat;
+  totalQuestions: number;
+}
+
+function formatQuestionTypeForExport(type: QuestionType): string {
+  switch (type) {
+    case 'pg':
+      return 'PG';
+    case 'pgk':
+      return 'PGK_MCMA';
+    case 'pgk_kategori':
+      return 'PGK_KATEGORI';
+    case 'isian':
+      return 'ISIAN_SINGKAT';
+    case 'essay':
+      return 'URAIAN';
+    default:
+      return 'PG';
+  }
+}
+
+function formatQuestionTypeReadable(type: QuestionType): string {
+  switch (type) {
+    case 'pg':
+      return 'Pilihan Ganda';
+    case 'pgk':
+      return 'PG Kompleks (MCMA)';
+    case 'pgk_kategori':
+      return 'PG Kompleks Kategori';
+    case 'isian':
+      return 'Isian Singkat';
+    case 'essay':
+      return 'Uraian';
+    default:
+      return 'Pilihan Ganda';
+  }
+}
+
+function getExportCategoryLabels(q: Question): [string, string] {
+  if (q.categoryLabels && q.categoryLabels.length === 2) {
+    return [
+      q.categoryLabels[0]?.trim() || 'Sesuai',
+      q.categoryLabels[1]?.trim() || 'Tidak Sesuai',
+    ];
+  }
+  const fromOpt = q.options?.find((o) => o.categoryPair && o.categoryPair.length === 2)?.categoryPair;
+  if (fromOpt) {
+    return [fromOpt[0]?.trim() || 'Sesuai', fromOpt[1]?.trim() || 'Tidak Sesuai'];
+  }
+  return ['Sesuai', 'Tidak Sesuai'];
+}
+
+function formatAnswerKeyForExport(q: Question): string {
+  const options = q.options || [];
+  if (q.type === 'pg') {
+    const matched = options.find((o) => o.id === q.correctOptionId);
+    return matched?.label || (q.correctOptionId || '').replace(/^opt-/i, '').toUpperCase() || '';
+  }
+  if (q.type === 'pgk') {
+    const ids = q.correctOptionIds || [];
+    return ids
+      .map((id) => options.find((o) => o.id === id)?.label || id.replace(/^opt-/i, '').toUpperCase())
+      .filter(Boolean)
+      .join(', ');
+  }
+  if (q.type === 'pgk_kategori') {
+    const [labelA, labelB] = getExportCategoryLabels(q);
+    const keyMap = new Map<string, 'A' | 'B'>();
+    for (const entry of q.correctOptionIds || []) {
+      const [optId, side] = String(entry).split(':');
+      if (optId) keyMap.set(optId, side === 'B' ? 'B' : 'A');
+    }
+    return options
+      .map((opt) => {
+        const side = keyMap.get(opt.id) || 'A';
+        return `${opt.label}:${side === 'B' ? labelB : labelA}`;
+      })
+      .join(', ');
+  }
+  if (q.type === 'isian') {
+    if (q.essayKeywords && q.essayKeywords.length > 0) {
+      return q.essayKeywords.join(', ');
+    }
+    return q.essaySampleAnswer || '';
+  }
+  return '';
+}
+
+function getOptionByLetter(q: Question, letter: string, fallbackIdx: number): QuestionOption | undefined {
+  const options = q.options || [];
+  const byLabel = options.find((o) => (o.label || '').trim().toUpperCase() === letter);
+  if (byLabel) return byLabel;
+  return options[fallbackIdx];
+}
+
+function escapeHtmlForExport(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeExportMediaUrl(rawUrl?: string, originUrl?: string): string | null {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return null;
+  let candidate = trimmed;
+  if (candidate.startsWith('/')) {
+    const cleanOrigin = (originUrl || '').trim().replace(/\/+$/, '');
+    if (!cleanOrigin) return candidate;
+    candidate = `${cleanOrigin}${candidate}`;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function splitMarkdownTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map((cell) => cell.trim());
+}
+
+function isMarkdownDividerLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|') && !trimmed.includes('-')) return false;
+  const cells = splitMarkdownTableRow(trimmed);
+  return cells.length > 0 && cells.every((cell) => /^:?-{2,}:?$/.test(cell));
+}
+
+function renderRichTextToHtml(rawText?: string): string {
+  if (!rawText || !rawText.trim()) return '';
+  const lines = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const htmlParts: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Detect Markdown pipe table block (>= 2 pipe lines)
+    if (trimmed.startsWith('|') && i + 1 < lines.length && lines[i + 1].trim().startsWith('|')) {
+      const tableLines: string[] = [];
+      while (i < lines.length && lines[i].trim().startsWith('|')) {
+        tableLines.push(lines[i].trim());
+        i += 1;
+      }
+      if (tableLines.length >= 2) {
+        const hasDivider = isMarkdownDividerLine(tableLines[1]);
+        const headerCells = splitMarkdownTableRow(tableLines[0]);
+        const bodyRows = (hasDivider ? tableLines.slice(2) : tableLines.slice(1)).map(
+          splitMarkdownTableRow
+        );
+        const colCount = Math.max(
+          headerCells.length,
+          ...bodyRows.map((r) => r.length)
+        );
+        let tableHtml =
+          '<table class="stim-table" style="width:100%;border-collapse:collapse;margin:8px 0;font-size:10.5pt;"><thead><tr>';
+        for (let c = 0; c < colCount; c++) {
+          tableHtml += `<th dir="auto" style="border:1px solid #94a3b8;background:#f1f5f9;padding:5px 8px;text-align:left;font-weight:bold;">${escapeHtmlForExport(headerCells[c] || '')}</th>`;
+        }
+        tableHtml += '</tr></thead><tbody>';
+        for (const row of bodyRows) {
+          tableHtml += '<tr>';
+          for (let c = 0; c < colCount; c++) {
+            tableHtml += `<td dir="auto" style="border:1px solid #cbd5e1;padding:5px 8px;">${escapeHtmlForExport(row[c] || '')}</td>`;
+          }
+          tableHtml += '</tr>';
+        }
+        tableHtml += '</tbody></table>';
+        htmlParts.push(tableHtml);
+        continue;
+      }
+    }
+
+    htmlParts.push(
+      `<p dir="auto" style="margin:0 0 6px 0;line-height:1.55;">${escapeHtmlForExport(line)}</p>`
+    );
+    i += 1;
+  }
+
+  return htmlParts.join('');
+}
+
+function sortQuestionsForExport(
+  questions: Question[],
+  assessments: ExportAssessmentMeta[]
+): Question[] {
+  const assessmentOrder = new Map<string, number>();
+  assessments.forEach((asm, idx) => assessmentOrder.set(asm.id, idx));
+  return [...questions].sort((a, b) => {
+    const asmDiff =
+      (assessmentOrder.get(a.assessmentId) ?? Number.MAX_SAFE_INTEGER) -
+      (assessmentOrder.get(b.assessmentId) ?? Number.MAX_SAFE_INTEGER);
+    if (asmDiff !== 0) return asmDiff;
+    return (a.orderNumber || 0) - (b.orderNumber || 0);
+  });
+}
+
+function buildExportSpreadsheetRows(
+  questions: Question[],
+  assessmentMap: Map<string, ExportAssessmentMeta>,
+  includeAssessmentCols: boolean
+) {
+  const hasOptionE = questions.some(
+    (q) =>
+      (q.options || []).length > 4 ||
+      (q.options || []).some((o) => (o.label || '').toUpperCase() === 'E')
+  );
+  const hasOptionImages = questions.some((q) => (q.options || []).some((o) => Boolean(o.imageUrl)));
+  const hasCaptions = questions.some((q) => Boolean(q.imageCaption || q.videoCaption));
+
+  const rows = questions.map((q, idx) => {
+    const asm = assessmentMap.get(q.assessmentId);
+    const optA = getOptionByLetter(q, 'A', 0);
+    const optB = getOptionByLetter(q, 'B', 1);
+    const optC = getOptionByLetter(q, 'C', 2);
+    const optD = getOptionByLetter(q, 'D', 3);
+    const optE = getOptionByLetter(q, 'E', 4);
+    const isTextType = q.type === 'essay' || q.type === 'isian';
+    const catLabels = q.type === 'pgk_kategori' ? getExportCategoryLabels(q) : null;
+
+    const row: Record<string, string | number> = {};
+    if (includeAssessmentCols) {
+      row['Asesmen'] = asm?.title || q.assessmentId;
+      row['Mata Pelajaran'] = asm?.subject || '';
+      row['Kelas'] = asm?.gradeLevel || '';
+    }
+    row['No'] = q.orderNumber || idx + 1;
+    row['Tipe'] = formatQuestionTypeForExport(q.type);
+    row['Label Kategori'] = catLabels ? `${catLabels[0]} | ${catLabels[1]}` : '';
+    row['Domain'] = q.domain || 'Literasi Membaca';
+    row['Level'] = q.cognitiveLevel || 'L2 Penerapan';
+    row['Poin'] = Number(q.maxPoints || 10);
+    row['Judul Stimulus'] = q.stimulusTitle || '';
+    row['Stimulus'] = q.stimulusPassage || '';
+    row['Pertanyaan'] = q.prompt || '';
+    row['Opsi A'] = isTextType ? '' : optA?.text || '';
+    row['Opsi B'] = isTextType ? '' : optB?.text || '';
+    row['Opsi C'] = isTextType ? '' : optC?.text || '';
+    row['Opsi D'] = isTextType ? '' : optD?.text || '';
+    if (hasOptionE) {
+      row['Opsi E'] = isTextType ? '' : optE?.text || '';
+    }
+    row['Kunci'] = formatAnswerKeyForExport(q);
+    row['Kata Kunci'] = isTextType ? (q.essayKeywords || []).join(', ') : '';
+    row['Jawaban Ideal'] = isTextType ? q.essaySampleAnswer || '' : '';
+    row['Gambar'] = q.imageUrl || '';
+    row['Video'] = q.videoUrl || '';
+    if (hasCaptions) {
+      row['Keterangan Gambar'] = q.imageCaption || '';
+      row['Keterangan Video'] = q.videoCaption || '';
+    }
+    if (hasOptionImages) {
+      row['Gambar A'] = isTextType ? '' : optA?.imageUrl || '';
+      row['Gambar B'] = isTextType ? '' : optB?.imageUrl || '';
+      row['Gambar C'] = isTextType ? '' : optC?.imageUrl || '';
+      row['Gambar D'] = isTextType ? '' : optD?.imageUrl || '';
+      if (hasOptionE) {
+        row['Gambar E'] = isTextType ? '' : optE?.imageUrl || '';
+      }
+    }
+    return row;
+  });
+
+  return { rows, includeAssessmentCols, hasOptionE, hasCaptions, hasOptionImages };
+}
+
+function buildQuestionsExcelBuffer(options: BuildQuestionsExportOptions): Buffer {
+  const assessmentMap = new Map(options.assessments.map((a) => [a.id, a]));
+  const sorted = sortQuestionsForExport(options.questions, options.assessments);
+  const includeAssessmentCols = Boolean(options.isAllScope || options.assessments.length > 1);
+
+  const { rows, hasOptionE, hasCaptions, hasOptionImages } = buildExportSpreadsheetRows(
+    sorted,
+    assessmentMap,
+    includeAssessmentCols
+  );
+
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(rows);
+  const cols: { wch: number }[] = [];
+  if (includeAssessmentCols) {
+    cols.push({ wch: 30 }, { wch: 22 }, { wch: 12 });
+  }
+  cols.push(
+    { wch: 5 },
+    { wch: 15 },
+    { wch: 22 },
+    { wch: 18 },
+    { wch: 15 },
+    { wch: 6 },
+    { wch: 28 },
+    { wch: 45 },
+    { wch: 45 },
+    { wch: 30 },
+    { wch: 30 },
+    { wch: 30 },
+    { wch: 30 }
+  );
+  if (hasOptionE) cols.push({ wch: 30 });
+  cols.push({ wch: 32 }, { wch: 35 }, { wch: 40 }, { wch: 30 }, { wch: 30 });
+  if (hasCaptions) cols.push({ wch: 24 }, { wch: 24 });
+  if (hasOptionImages) {
+    cols.push({ wch: 28 }, { wch: 28 }, { wch: 28 }, { wch: 28 });
+    if (hasOptionE) cols.push({ wch: 28 });
+  }
+  ws['!cols'] = cols;
+  XLSX.utils.book_append_sheet(wb, ws, 'Bank_Soal');
+
+  const countByAssessment = new Map<string, number>();
+  for (const q of sorted) {
+    countByAssessment.set(q.assessmentId, (countByAssessment.get(q.assessmentId) || 0) + 1);
+  }
+  const infoRows = options.assessments.map((asm, idx) => ({
+    No: idx + 1,
+    'Judul Asesmen': asm.title,
+    'Mata Pelajaran': asm.subject,
+    Kelas: asm.gradeLevel,
+    Pengampu: asm.assignedTeacherName || '-',
+    Jadwal: [asm.scheduledDate, asm.scheduleWindow].filter(Boolean).join(' · ') || 'Fleksibel',
+    Status: asm.status === 'active' ? 'Aktif' : 'Draft',
+    'Jumlah Soal': countByAssessment.get(asm.id) || 0,
+  }));
+  const infoWs = XLSX.utils.json_to_sheet(infoRows);
+  infoWs['!cols'] = [
+    { wch: 5 },
+    { wch: 34 },
+    { wch: 22 },
+    { wch: 12 },
+    { wch: 24 },
+    { wch: 24 },
+    { wch: 12 },
+    { wch: 14 },
+  ];
+  XLSX.utils.book_append_sheet(wb, infoWs, 'Info_Asesmen');
+
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+}
+
+function buildQuestionsCsvString(options: BuildQuestionsExportOptions): string {
+  const assessmentMap = new Map(options.assessments.map((a) => [a.id, a]));
+  const sorted = sortQuestionsForExport(options.questions, options.assessments);
+  const includeAssessmentCols = Boolean(options.isAllScope || options.assessments.length > 1);
+  const { rows } = buildExportSpreadsheetRows(sorted, assessmentMap, includeAssessmentCols);
+
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(rows);
+  XLSX.utils.book_append_sheet(wb, ws, 'Bank_Soal');
+  return '\uFEFF' + XLSX.utils.sheet_to_csv(ws);
+}
+
+function buildQuestionsTextString(options: BuildQuestionsExportOptions): string {
+  const sorted = sortQuestionsForExport(options.questions, options.assessments);
+  return sorted
+    .map((q, idx) => {
+      const lines: string[] = [];
+      lines.push(`[SOAL ${q.orderNumber || idx + 1}]`);
+      lines.push(`Tipe: ${formatQuestionTypeForExport(q.type)}`);
+      if (q.type === 'pgk_kategori') {
+        const [a, b] = getExportCategoryLabels(q);
+        lines.push(`Kategori: ${a} | ${b}`);
+      }
+      lines.push(`Domain: ${q.domain || 'Literasi Membaca'}`);
+      lines.push(`Level: ${q.cognitiveLevel || 'L2 Penerapan'}`);
+      lines.push(`Poin: ${Number(q.maxPoints || 10)}`);
+      if (q.stimulusTitle?.trim()) {
+        lines.push(`Judul Stimulus: ${q.stimulusTitle.trim().replace(/\r?\n/g, ' ')}`);
+      }
+      if (q.stimulusPassage?.trim()) {
+        lines.push(`Stimulus: ${q.stimulusPassage.trim()}`);
+      }
+      if (q.imageUrl?.trim()) {
+        lines.push(`Gambar: ${q.imageUrl.trim()}`);
+      }
+      if (q.imageCaption?.trim()) {
+        lines.push(`Keterangan Gambar: ${q.imageCaption.trim().replace(/\r?\n/g, ' ')}`);
+      }
+      if (q.videoUrl?.trim()) {
+        lines.push(`Video: ${q.videoUrl.trim()}`);
+      }
+      if (q.videoCaption?.trim()) {
+        lines.push(`Keterangan Video: ${q.videoCaption.trim().replace(/\r?\n/g, ' ')}`);
+      }
+      lines.push(`Pertanyaan: ${(q.prompt || '').trim().replace(/\r?\n+/g, ' ')}`);
+
+      if (q.type !== 'essay' && q.type !== 'isian') {
+        for (const opt of q.options || []) {
+          const cleanText = (opt.text || '').trim().replace(/\r?\n+/g, ' ');
+          const imgSuffix = opt.imageUrl ? ` [IMG:${opt.imageUrl.trim()}]` : '';
+          lines.push(`${opt.label}. ${cleanText}${imgSuffix}`);
+        }
+        const keyStr = formatAnswerKeyForExport(q);
+        if (keyStr) {
+          lines.push(`Kunci: ${keyStr}`);
+        }
+      } else if (q.type === 'isian') {
+        const keyStr = formatAnswerKeyForExport(q);
+        if (keyStr) {
+          lines.push(`Kunci: ${keyStr}`);
+        }
+        if (q.essaySampleAnswer?.trim()) {
+          lines.push(`Jawaban Ideal: ${q.essaySampleAnswer.trim().replace(/\r?\n+/g, ' ')}`);
+        }
+      } else {
+        if (q.essayKeywords && q.essayKeywords.length > 0) {
+          lines.push(`Kata Kunci: ${q.essayKeywords.join(', ')}`);
+        }
+        if (q.essaySampleAnswer?.trim()) {
+          lines.push(`Jawaban Ideal: ${q.essaySampleAnswer.trim().replace(/\r?\n+/g, ' ')}`);
+        }
+      }
+      return lines.join('\n');
+    })
+    .join('\n\n---\n\n');
+}
+
+function buildQuestionsWordHtml(options: BuildQuestionsExportOptions): string {
+  const schoolName = options.schoolName?.trim() || "MI Ma'arif Al Ihsan Soborejo";
+  const assessmentMap = new Map(options.assessments.map((a) => [a.id, a]));
+  const sorted = sortQuestionsForExport(options.questions, options.assessments);
+  const totalPoints = sorted.reduce((sum, q) => sum + Number(q.maxPoints || 0), 0);
+  const exportedDate = new Date().toLocaleDateString('id-ID', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
+
+  // Group questions by assessment so 'all' exports read cleanly chapter by chapter
+  const grouped = new Map<string, Question[]>();
+  for (const q of sorted) {
+    const arr = grouped.get(q.assessmentId) || [];
+    arr.push(q);
+    grouped.set(q.assessmentId, arr);
+  }
+
+  let sectionsHtml = '';
+  for (const [asmId, qList] of grouped.entries()) {
+    const asm = assessmentMap.get(asmId);
+    const asmHeader = asm
+      ? `${asm.title} — ${asm.subject} (${asm.gradeLevel})`
+      : options.scopeTitle;
+    const asmMeta = [
+      asm?.assignedTeacherName ? `Pengampu: ${asm.assignedTeacherName}` : '',
+      asm?.scheduledDate ? `Tanggal: ${asm.scheduledDate}` : '',
+      asm?.scheduleWindow ? `Sesi: ${asm.scheduleWindow}` : '',
+      `Jumlah Soal: ${qList.length}`,
+    ]
+      .filter(Boolean)
+      .join(' | ');
+
+    sectionsHtml += `
+      <div style="margin-top:18px;margin-bottom:12px;padding:10px 14px;background:#f8fafc;border:1px solid #cbd5e1;border-left:4px solid #047857;">
+        <div style="font-size:12pt;font-weight:bold;color:#0f172a;">${escapeHtmlForExport(asmHeader)}</div>
+        ${asmMeta ? `<div style="font-size:9.5pt;color:#475569;margin-top:3px;">${escapeHtmlForExport(asmMeta)}</div>` : ''}
+      </div>
+    `;
+
+    for (let i = 0; i < qList.length; i++) {
+      const q = qList[i];
+      const safeImg = sanitizeExportMediaUrl(q.imageUrl, options.originUrl);
+      const safeVideo = sanitizeExportMediaUrl(q.videoUrl, options.originUrl);
+      const numLabel = q.orderNumber || i + 1;
+
+      let optionsHtml = '';
+      if (q.type === 'pg' || q.type === 'pgk') {
+        optionsHtml = '<div style="margin-top:8px;margin-left:14px;">';
+        for (const opt of q.options || []) {
+          const safeOptImg = sanitizeExportMediaUrl(opt.imageUrl, options.originUrl);
+          optionsHtml += `
+            <div dir="auto" style="margin-bottom:5px;line-height:1.45;">
+              <strong>${escapeHtmlForExport(opt.label)}.</strong> ${escapeHtmlForExport(opt.text || '')}
+              ${safeOptImg ? `<div style="margin:4px 0 6px 18px;"><img src="${escapeHtmlForExport(safeOptImg)}" alt="Opsi ${escapeHtmlForExport(opt.label)}" style="max-width:220px;max-height:150px;border:1px solid #cbd5e1;" /></div>` : ''}
+            </div>
+          `;
+        }
+        optionsHtml += '</div>';
+      } else if (q.type === 'pgk_kategori') {
+        const [labelA, labelB] = getExportCategoryLabels(q);
+        optionsHtml = `
+          <table style="width:100%;border-collapse:collapse;margin-top:8px;font-size:10pt;">
+            <thead>
+              <tr>
+                <th style="border:1px solid #94a3b8;background:#f1f5f9;padding:5px 8px;width:36px;text-align:center;">No</th>
+                <th style="border:1px solid #94a3b8;background:#f1f5f9;padding:5px 8px;text-align:left;">Pernyataan</th>
+                <th style="border:1px solid #94a3b8;background:#f1f5f9;padding:5px 8px;width:110px;text-align:center;">${escapeHtmlForExport(labelA)}</th>
+                <th style="border:1px solid #94a3b8;background:#f1f5f9;padding:5px 8px;width:110px;text-align:center;">${escapeHtmlForExport(labelB)}</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${(q.options || [])
+                .map(
+                  (opt) => `
+                <tr>
+                  <td style="border:1px solid #cbd5e1;padding:5px 8px;text-align:center;">${escapeHtmlForExport(opt.label)}</td>
+                  <td dir="auto" style="border:1px solid #cbd5e1;padding:5px 8px;">${escapeHtmlForExport(opt.text || '')}</td>
+                  <td style="border:1px solid #cbd5e1;padding:5px 8px;text-align:center;">&#9744;</td>
+                  <td style="border:1px solid #cbd5e1;padding:5px 8px;text-align:center;">&#9744;</td>
+                </tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>
+        `;
+      } else if (q.type === 'isian') {
+        optionsHtml = `
+          <div style="margin-top:8px;padding:8px 10px;border:1px dashed #94a3b8;color:#64748b;font-size:9.5pt;">
+            Jawaban Singkat: ....................................................................................
+          </div>
+        `;
+      } else {
+        optionsHtml = `
+          <div style="margin-top:8px;padding:10px;border:1px dashed #94a3b8;color:#64748b;font-size:9.5pt;min-height:48px;">
+            Jawaban Uraian:
+            <div style="margin-top:16px;border-bottom:1px dotted #cbd5e1;"></div>
+            <div style="margin-top:18px;border-bottom:1px dotted #cbd5e1;"></div>
+          </div>
+        `;
+      }
+
+      sectionsHtml += `
+        <div style="margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid #e2e8f0;page-break-inside:avoid;">
+          <div style="font-size:9pt;color:#475569;margin-bottom:4px;">
+            <strong>Soal No. ${numLabel}</strong> &middot; ${escapeHtmlForExport(formatQuestionTypeReadable(q.type))} &middot; ${escapeHtmlForExport(q.domain || '-')} &middot; ${escapeHtmlForExport(q.cognitiveLevel || '-')} &middot; Bobot ${Number(q.maxPoints || 10)} poin
+          </div>
+          ${
+            q.stimulusTitle || q.stimulusPassage
+              ? `<div style="background:#f8fafc;border:1px solid #e2e8f0;padding:8px 10px;margin-bottom:8px;">
+                  ${q.stimulusTitle ? `<div dir="auto" style="font-weight:bold;margin-bottom:4px;color:#0f172a;">${escapeHtmlForExport(q.stimulusTitle)}</div>` : ''}
+                  ${renderRichTextToHtml(q.stimulusPassage)}
+                 </div>`
+              : ''
+          }
+          ${
+            safeImg
+              ? `<div style="margin:6px 0 8px 0;">
+                  <img src="${escapeHtmlForExport(safeImg)}" alt="Gambar Soal ${numLabel}" style="max-width:420px;max-height:280px;border:1px solid #cbd5e1;" />
+                  ${q.imageCaption ? `<div style="font-size:9pt;color:#475569;font-style:italic;margin-top:2px;">${escapeHtmlForExport(q.imageCaption)}</div>` : ''}
+                 </div>`
+              : ''
+          }
+          ${
+            safeVideo
+              ? `<div style="font-size:9pt;color:#0369a1;margin:4px 0;">Video Pendukung: ${escapeHtmlForExport(safeVideo)}${q.videoCaption ? ` (${escapeHtmlForExport(q.videoCaption)})` : ''}</div>`
+              : ''
+          }
+          <div style="font-size:11pt;color:#0f172a;font-weight:500;">
+            ${renderRichTextToHtml(q.prompt)}
+          </div>
+          ${optionsHtml}
+        </div>
+      `;
+    }
+  }
+
+  const answerKeyRows = sorted
+    .map((q, idx) => {
+      const asm = assessmentMap.get(q.assessmentId);
+      const keySummary =
+        q.type === 'essay'
+          ? [
+              q.essayKeywords?.length ? `Kata Kunci: ${q.essayKeywords.join(', ')}` : '',
+              q.essaySampleAnswer ? `Referensi: ${q.essaySampleAnswer}` : '',
+            ]
+              .filter(Boolean)
+              .join(' | ') || '-'
+          : formatAnswerKeyForExport(q) || q.essaySampleAnswer || '-';
+      return `
+        <tr>
+          <td style="border:1px solid #cbd5e1;padding:5px 8px;text-align:center;">${q.orderNumber || idx + 1}</td>
+          <td style="border:1px solid #cbd5e1;padding:5px 8px;">${escapeHtmlForExport(asm?.subject || asm?.title || '-')}</td>
+          <td style="border:1px solid #cbd5e1;padding:5px 8px;">${escapeHtmlForExport(formatQuestionTypeReadable(q.type))}</td>
+          <td style="border:1px solid #cbd5e1;padding:5px 8px;text-align:center;">${Number(q.maxPoints || 10)}</td>
+          <td dir="auto" style="border:1px solid #cbd5e1;padding:5px 8px;">${escapeHtmlForExport(keySummary)}</td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  return `<!DOCTYPE html>
+<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40" lang="id">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtmlForExport(options.scopeTitle)}</title>
+  <style>
+    body { font-family: Calibri, Arial, sans-serif; font-size: 11pt; color: #0f172a; margin: 24px; }
+    h1, h2, h3 { margin: 0; }
+  </style>
+</head>
+<body>
+  <div style="border-bottom:2px solid #047857;padding-bottom:10px;margin-bottom:16px;">
+    <div style="font-size:10pt;font-weight:bold;color:#047857;text-transform:uppercase;letter-spacing:0.5px;">${escapeHtmlForExport(schoolName)} &middot; Bank Soal CBT</div>
+    <h1 style="font-size:16pt;margin-top:4px;color:#0f172a;">${escapeHtmlForExport(options.scopeTitle)}</h1>
+    <div style="font-size:9.5pt;color:#475569;margin-top:4px;">
+      Total: ${sorted.length} butir soal &middot; Total bobot: ${totalPoints} poin &middot; Diunduh: ${escapeHtmlForExport(exportedDate)}
+    </div>
+  </div>
+
+  ${sectionsHtml}
+
+  <div style="page-break-before:always;margin-top:24px;">
+    <h2 style="font-size:13pt;color:#0f172a;border-bottom:1px solid #cbd5e1;padding-bottom:6px;margin-bottom:10px;">
+      Lampiran: Kunci Jawaban &amp; Pedoman Penskoran
+    </h2>
+    <table style="width:100%;border-collapse:collapse;font-size:9.5pt;">
+      <thead>
+        <tr>
+          <th style="border:1px solid #94a3b8;background:#f1f5f9;padding:5px 8px;width:44px;text-align:center;">No</th>
+          <th style="border:1px solid #94a3b8;background:#f1f5f9;padding:5px 8px;text-align:left;">Mata Pelajaran</th>
+          <th style="border:1px solid #94a3b8;background:#f1f5f9;padding:5px 8px;text-align:left;">Tipe Soal</th>
+          <th style="border:1px solid #94a3b8;background:#f1f5f9;padding:5px 8px;width:54px;text-align:center;">Poin</th>
+          <th style="border:1px solid #94a3b8;background:#f1f5f9;padding:5px 8px;text-align:left;">Kunci / Kata Kunci Penilaian</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${answerKeyRows}
+      </tbody>
+    </table>
+  </div>
+</body>
+</html>`;
+}
+
+function buildQuestionsJsonString(options: BuildQuestionsExportOptions): string {
+  const assessmentMap = new Map(options.assessments.map((a) => [a.id, a]));
+  const sorted = sortQuestionsForExport(options.questions, options.assessments);
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    schoolName: options.schoolName || "MI Ma'arif Al Ihsan Soborejo",
+    scope: options.scopeTitle,
+    assessmentsCount: options.assessments.length,
+    totalQuestions: sorted.length,
+    assessments: options.assessments,
+    questions: sorted.map((q) => {
+      const asm = assessmentMap.get(q.assessmentId);
+      return {
+        ...q,
+        assessmentTitle: asm?.title || q.assessmentId,
+        subject: asm?.subject || '',
+        gradeLevel: asm?.gradeLevel || '',
+        formattedAnswerKey: formatAnswerKeyForExport(q),
+      };
+    }),
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export function buildQuestionsExport(options: BuildQuestionsExportOptions): BuiltQuestionsExport {
+  const totalQuestions = options.questions.length;
+  switch (options.format) {
+    case 'xlsx':
+      return {
+        buffer: buildQuestionsExcelBuffer(options),
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        extension: 'xlsx',
+        totalQuestions,
+      };
+    case 'csv':
+      return {
+        buffer: Buffer.from(buildQuestionsCsvString(options), 'utf-8'),
+        mimeType: 'text/csv; charset=utf-8',
+        extension: 'csv',
+        totalQuestions,
+      };
+    case 'txt':
+      return {
+        buffer: Buffer.from(buildQuestionsTextString(options), 'utf-8'),
+        mimeType: 'text/plain; charset=utf-8',
+        extension: 'txt',
+        totalQuestions,
+      };
+    case 'doc':
+      return {
+        buffer: Buffer.from(buildQuestionsWordHtml(options), 'utf-8'),
+        mimeType: 'application/msword; charset=utf-8',
+        extension: 'doc',
+        totalQuestions,
+      };
+    case 'json':
+      return {
+        buffer: Buffer.from(buildQuestionsJsonString(options), 'utf-8'),
+        mimeType: 'application/json; charset=utf-8',
+        extension: 'json',
+        totalQuestions,
+      };
+  }
+}
+

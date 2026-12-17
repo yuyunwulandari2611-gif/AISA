@@ -49,12 +49,14 @@ import {
 import {
   buildCsvTemplateString,
   buildExcelTemplateBuffer,
+  buildQuestionsExport,
   buildTextTemplateString,
   convertDraftToQuestion,
   parseQuestionsDocument,
   parseStructuredText,
   summarizeParsedDrafts,
   type ParsedQuestionDraft,
+  type QuestionExportFormat,
 } from './documentParser.ts';
 import {
   GOOGLE_APPS_SCRIPT_CODE,
@@ -2829,6 +2831,145 @@ export function createApiApp(): express.Express {
       res.status(500).json({ error: 'Gagal menghapus soal.' });
     }
   });
+
+  app.get(
+    '/api/assessments/:assessmentId/questions/export',
+    requireRoles('admin', 'guru'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const authUser = req.authUser!;
+        const assessmentId = String(req.params.assessmentId || '').trim();
+        if (!assessmentId) {
+          return res.status(400).json({ error: 'ID asesmen tidak valid.' });
+        }
+
+        const rawFormat = String(req.query.format || 'xlsx')
+          .trim()
+          .toLowerCase();
+        const allowedFormats: QuestionExportFormat[] = ['xlsx', 'doc', 'txt', 'csv', 'json'];
+        if (!allowedFormats.includes(rawFormat as QuestionExportFormat)) {
+          return res.status(400).json({
+            error: 'Format unduhan tidak valid. Gunakan xlsx, doc, txt, csv, atau json.',
+          });
+        }
+        const format = rawFormat as QuestionExportFormat;
+
+        const db = await loadDb({ forceFresh: true });
+        const isAllScope = assessmentId.toLowerCase() === 'all';
+        let targetAssessments: Assessment[] = [];
+
+        if (isAllScope) {
+          targetAssessments =
+            authUser.role === 'guru'
+              ? db.assessments.filter((a) => a.assignedTeacherId === authUser.id)
+              : [...db.assessments];
+          if (targetAssessments.length === 0) {
+            return res.status(404).json({
+              error: 'Belum ada jadwal asesmen yang tersedia untuk diunduh.',
+            });
+          }
+        } else {
+          const targetAsm = db.assessments.find((a) => a.id === assessmentId);
+          if (!targetAsm) {
+            return res.status(404).json({ error: 'Jadwal asesmen tidak ditemukan.' });
+          }
+          if (authUser.role === 'guru' && targetAsm.assignedTeacherId !== authUser.id) {
+            return res.status(403).json({
+              error:
+                'Akses ditolak: Anda hanya dapat mengunduh soal pada jadwal penugasan Anda sendiri.',
+            });
+          }
+          targetAssessments = [targetAsm];
+        }
+
+        const allowedAsmIds = new Set(targetAssessments.map((a) => a.id));
+        const matchedQuestions = db.questions
+          .filter((q) => allowedAsmIds.has(q.assessmentId))
+          .map((q) => ({
+            ...q,
+            imageUrl: toServedMediaUrl(q.imageUrl),
+            videoUrl: toServedMediaUrl(q.videoUrl),
+            options: (q.options || []).map((opt) =>
+              opt.imageUrl ? { ...opt, imageUrl: toServedMediaUrl(opt.imageUrl) } : opt
+            ),
+          }));
+
+        if (matchedQuestions.length === 0) {
+          return res.status(404).json({
+            error: 'Belum ada butir soal yang diupload untuk diunduh.',
+          });
+        }
+
+        const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+          .split(',')[0]
+          .trim()
+          .toLowerCase();
+        const safeProto =
+          forwardedProto === 'https' || forwardedProto === 'http'
+            ? forwardedProto
+            : req.protocol === 'https'
+              ? 'https'
+              : 'http';
+        const rawHost = String(req.get('host') || '').trim();
+        const originUrl =
+          rawHost && /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost)
+            ? `${safeProto}://${rawHost}`
+            : undefined;
+
+        const schoolName = db.siteSettings?.schoolName || DEFAULT_SITE_SETTINGS.schoolName;
+        const singleAsm = !isAllScope ? targetAssessments[0] : undefined;
+        const scopeTitle = singleAsm
+          ? `${singleAsm.title} (${singleAsm.gradeLevel})`
+          : authUser.role === 'guru'
+            ? `Semua Bank Soal Penugasan — ${authUser.name}`
+            : 'Semua Bank Soal Madrasah';
+
+        const built = buildQuestionsExport({
+          format,
+          scopeTitle,
+          schoolName,
+          isAllScope,
+          assessments: targetAssessments.map((a) => ({
+            id: a.id,
+            title: a.title,
+            subject: a.subject,
+            gradeLevel: a.gradeLevel,
+            category: a.category,
+            token: a.token,
+            durationMinutes: a.durationMinutes,
+            scheduledDate: a.scheduledDate,
+            scheduleWindow: a.scheduleWindow,
+            assignedTeacherName: a.assignedTeacherName,
+            status: a.status,
+          })),
+          questions: matchedQuestions,
+          originUrl,
+        });
+
+        const rawSlug = singleAsm
+          ? `${singleAsm.subject}_${singleAsm.gradeLevel}`
+          : authUser.role === 'guru'
+            ? `Semua_Soal_${authUser.name}`
+            : 'Semua_Bank_Soal';
+        const safeSlug =
+          rawSlug
+            .replace(/[^a-zA-Z0-9_-]+/g, '_')
+            .replace(/^_+|_+$/g, '')
+            .slice(0, 64) || 'Bank_Soal';
+        const dateStamp = new Date().toISOString().slice(0, 10);
+        const filename = `Bank_Soal_${safeSlug}_${dateStamp}.${built.extension}`;
+
+        res.setHeader('Content-Type', built.mimeType);
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'no-store');
+        return res.send(built.buffer);
+      } catch (err) {
+        console.error('Export questions error:', err);
+        return res.status(500).json({ error: 'Gagal menyiapkan unduhan bank soal.' });
+      }
+    }
+  );
 
   app.delete(
     '/api/assessments/:assessmentId/questions',
